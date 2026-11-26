@@ -46,3 +46,30 @@ class HandoffAdapterTests(unittest.TestCase):
         self.handoff.call.return_value={'allowed':False}
         self.feed([message(1)]);self.worker.tick()
         self.assertEqual(self.status(1),'cancelled');self.assertEqual(self.chip.sent,[])
+
+    def test_reset_then_message_replies_through_real_handoff_store(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'control'))
+        from consultation import ConsultationStore
+        from bridge import RESET_REPLY
+        store=ConsultationStore(Path(self.temp.name)/'handoff.db',
+            {'group_id':5,'manager_ids':[7]},Mock(return_value={'message_id':101,'text':'Manager requested'}),
+            Mock(),Mock(),Mock(),Mock(),lambda:self.now)
+        self.addCleanup(store.db.close)
+        self.config['reset_allowed_chat_ids']=[11]
+        self.handoff.call.side_effect=lambda route,payload: getattr(store,route.strip('/').replace('-','_'))(payload)
+        self.handoff.state.side_effect=lambda channel,chat,stamp=None: store.state({'channel':channel,'chat':str(chat),'stamp':stamp})
+        self.handoff.event.side_effect=lambda channel,chat,mid,text,outgoing=False,stamp=None: store.event(
+            {'channel':channel,'chat':str(chat),'mid':str(mid),'text':text,'outgoing':outgoing,'stamp':stamp})
+        store.request({'channel':'telegram','chat':'11','source':'old','kind':'human','question':'Manager please'})
+        store.command({'group':5,'sender':7,'id':20,'reply_to':101,'text':'/takeover'})
+        self.feed([message(1,'old unanswered')]);self.worker.tick()
+        self.assertEqual(self.status(1),'cancelled')
+        self.now=1010
+        self.feed([message(2,'/reset',stamp=1010),message(3,'fresh question',stamp=1010)])
+        self.worker.tick()
+        self.assertEqual(self.chip.sent,[(11,2,RESET_REPLY),(11,3,'reply: fresh question')])
+        self.assertEqual(self.model.calls,[([], 'fresh question')])
+        self.worker=self.create_worker();self.worker.tick()
+        self.assertEqual(len(self.chip.sent),2)

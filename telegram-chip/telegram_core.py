@@ -6,10 +6,13 @@ that can be used by both the MCP server and the HTTP API.
 """
 
 import os
+import hashlib
+import io
 import json
 import logging
 import re
 import asyncio
+import time
 import random
 from datetime import datetime, timedelta
 from enum import Enum
@@ -17,14 +20,16 @@ from typing import List, Dict, Optional, Union, Any
 from pathlib import Path
 from functools import wraps
 from contextlib import asynccontextmanager
+from collections import deque
 import secrets as _secrets
 
 from dotenv import load_dotenv
 from pythonjsonlogger import jsonlogger
-from telethon import TelegramClient, functions, utils
+from telethon import TelegramClient, events, functions, types, utils
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError as TelethonFloodWaitError
-from telethon.errors import ChatNotModifiedError, RPCError, ServerError, TimedOutError
+from telethon.errors import ChatNotModifiedError, RPCError, ServerError, TimedOutError, ImageProcessFailedError
+from photo_upload import prepare_photo, PhotoAlbumRejected
 from telethon.tl.types.messages import InvitedUsers
 from telethon.tl.types import (
     InputPhoneContact,
@@ -37,6 +42,7 @@ from telethon.tl.types import (
     ChannelParticipantsKicked,
     ChannelParticipantsAdmins,
     InputChatPhotoEmpty,
+    DocumentAttributeVideo,
 )
 
 # Load environment variables
@@ -51,6 +57,8 @@ LOCK_PATH = os.getenv("TELEGRAM_CORE_LOCK_PATH", "/tmp/telegram-core.lock")
 from media_info import (  # noqa: E402  (local module, after env load)
     TRANSCRIBABLE_KINDS,
     describe_media,
+    incoming_image_info,
+    incoming_voice_info,
     media_marker,
     message_text_with_marker,
 )
@@ -69,6 +77,28 @@ GROQ_KEY_FILE_CANDIDATES = [
     Path.home() / ".config" / "telegram-chip" / "groq-api-key",
 ]
 EXPORT_DIR = Path(os.getenv("CHIP_EXPORT_DIR", str(SKILL_DIR / "exports")))
+
+
+class ProductVideoUnavailable(ValueError):
+    """The approved MP4 could not be opened before sending."""
+
+
+class IncomingMessageMissing(ValueError):
+    """Telegram returned an empty result for an exact message lookup."""
+
+
+def dm_snapshot(message):
+    edited = getattr(message, "edit_date", None)
+    media = getattr(message, "media", None)
+    reply = getattr(message, "reply_to", None)
+    return {
+        "msg_id": message.id, "date": message.date.isoformat(),
+        "text": message.message or "", "out": message.out,
+        "edit_date": edited.isoformat() if edited else None,
+        "reply_to": getattr(reply, "reply_to_msg_id", None),
+        "grouped_id": getattr(message, "grouped_id", None),
+        "image": incoming_image_info(media), "voice": incoming_voice_info(media),
+    }
 
 
 class MediaFetchError(Exception):
@@ -446,6 +476,9 @@ class TelegramCore:
     def __init__(self):
         self.client: Optional[TelegramClient] = None
         self._started = False
+        self._dm_change_epoch = _secrets.token_hex(12)
+        self._dm_change_seq = 0
+        self._dm_changes = deque(maxlen=2000)
         self._typing_tasks = {}
         self._typing_deadlines = {}
         
@@ -481,7 +514,9 @@ class TelegramCore:
                 TELEGRAM_SESSION_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH
             )
 
+        self.client.add_event_handler(self._capture_dm_change, events.Raw())
         await self.client.start()
+        await self.client.catch_up()
         self._started = True
 
     async def stop(self):
@@ -494,6 +529,42 @@ class TelegramCore:
             await self.client.disconnect()
             self._started = False
         _release_lock()
+
+    async def _capture_dm_change(self, update):
+        if isinstance(update, types.UpdateEditMessage):
+            message = update.message
+            peer = getattr(message, "peer_id", None)
+            if not isinstance(peer, types.PeerUser) or message.out is not False:
+                return
+            try:
+                config = json.loads((SKILL_DIR / "agent/config.json").read_text())
+            except (OSError, ValueError):
+                return
+            allowed = config.get("allowed_chats", [{"chat_id": config.get("allowed_chat_id")}])
+            if peer.user_id not in {int(contact["chat_id"]) for contact in allowed if contact.get("chat_id")}:
+                return
+            change = {"kind": "edit", "chat_id": peer.user_id, "message": dm_snapshot(message)}
+        elif isinstance(update, types.UpdateDeleteMessages):
+            # Private Telegram updates provide account-local message IDs, without a chat or author.
+            change = {"kind": "delete", "ids": update.messages}
+        else:
+            return
+        self._dm_change_seq += 1
+        change.update(seq=self._dm_change_seq, seen_at=time.time())
+        self._dm_changes.append(change)
+
+    def dm_changes(self, epoch, after):
+        if epoch != self._dm_change_epoch:
+            after = 0
+        return {"epoch": self._dm_change_epoch, "cursor": self._dm_change_seq,
+                "changes": [change for change in self._dm_changes if change["seq"] > after]}
+
+    async def message_snapshots(self, chat_id, ids):
+        await self._wait_for_rate_limit()
+        peer = await self.client.get_input_entity(types.PeerUser(chat_id))
+        result = await self.client.get_messages(peer, ids=ids)
+        return [dm_snapshot(message) for message in result
+                if message is not None and message.chat_id == chat_id]
 
     # ==================== Rate Limiting ====================
     
@@ -655,6 +726,7 @@ class TelegramCore:
                     "out": msg.out,
                     "image": image_info,
                     "voice": voice_info,
+                    "reply_to": getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
                 })
 
             if new_msgs:
@@ -1105,6 +1177,7 @@ class TelegramCore:
             result["mime_type"] = media_desc.mime_type if media_desc else None
             result["size"] = media_desc.size if media_desc else None
             result["duration"] = media_desc.duration if media_desc else None
+            result["media_unread"] = getattr(message, 'media_unread', None)
             if message.media and type(message.media).__name__ == "MessageMediaPoll":
                 poll_payload = {}
                 poll = getattr(message.media, "poll", None)
@@ -1256,7 +1329,7 @@ class TelegramCore:
         logger.warning("send refused: contact %s never wrote first", getattr(entity, "id", "?"))
         raise SendRefusedError()
 
-    async def mark_read(self, chat_id, max_id):
+    async def mark_read(self, chat_id, max_id, play_voice_after_read=False, capture_message=False):
         """Acknowledge only through a verified incoming message in this chat."""
         chat_id,error=validate_ids('chat_id',chat_id)
         if error:raise ValueError(error)
@@ -1264,12 +1337,54 @@ class TelegramCore:
         await self._wait_for_rate_limit()
         entity=await self.client.get_entity(chat_id)
         message=await self.client.get_messages(entity,ids=max_id)
+        if message is None and capture_message:
+            raise IncomingMessageMissing("Incoming message is no longer available")
         if (message is None or message.id!=max_id or message.out is not False
                 or message.chat_id!=utils.get_peer_id(entity)):
             raise ValueError('Target must be an incoming message in the specified chat')
         acknowledged=await self.client.send_read_acknowledge(entity,max_id=max_id)
         if not acknowledged:raise RuntimeError('Read acknowledgement was not confirmed')
-        return {'read_through_message_id':max_id,'acknowledged':True}
+        receipt={'read_through_message_id':max_id,'acknowledged':True}
+        if capture_message:
+            receipt['message'] = dm_snapshot(message)
+        if play_voice_after_read:
+            receipt['read_at']=time.time()
+            if incoming_voice_info(getattr(message,'media',None)) is not None:
+                try:
+                    # Keep this next to the read RPC: polling and transcription must not delay it.
+                    if message.media_unread is not False:
+                        await asyncio.sleep(2.0)
+                    await self._mark_verified_voice_played(entity,message,max_id)
+                    receipt.update(played_message_id=max_id,played_at=time.time())
+                except Exception as exc:
+                    logger.warning('Early voice playback acknowledgement failed for chat %s (%s)',chat_id,type(exc).__name__)
+        return receipt
+
+    async def mark_voice_played(self, chat_id, message_id):
+        """Mark only this verified incoming voice note's contents as consumed."""
+        chat_id,error=validate_ids('chat_id',chat_id)
+        if error:raise ValueError(error)
+        if type(message_id) is not int or message_id<=0:
+            raise ValueError('A positive message ID is required')
+        await self._wait_for_rate_limit()
+        entity=await self.client.get_entity(chat_id)
+        message=await self.client.get_messages(entity,ids=message_id)
+        if (message is None or message.id!=message_id or message.out is not False
+                or message.chat_id!=utils.get_peer_id(entity)
+                or incoming_voice_info(message.media) is None):
+            raise ValueError('Target must be an incoming voice note in the specified chat')
+        return await self._mark_verified_voice_played(entity,message,message_id)
+
+    async def _mark_verified_voice_played(self, entity, message, message_id):
+        if message.media_unread is not False:
+            request=(functions.channels.ReadMessageContentsRequest(channel=entity,id=[message_id])
+                     if isinstance(entity,Channel) else
+                     functions.messages.ReadMessageContentsRequest(id=[message_id]))
+            await self.client(request)
+            message=await self.client.get_messages(entity,ids=message_id)
+            if message is None or message.media_unread is not False:
+                raise RuntimeError('Voice playback acknowledgement was not confirmed')
+        return {'played_message_id':message_id,'acknowledged':True}
 
     async def _typing_loop(self, chat_id, entity):
         try:
@@ -1409,6 +1524,45 @@ class TelegramCore:
         except Exception as e:
             return log_and_format_error("send_file", e, chat_id=chat_id)
 
+    async def send_product_video(self, chat_id, digest, caption, reply_to, duration, width, height):
+        cache = (Path(__file__).resolve().parent.parent/'photos/state/video-cache').resolve()
+        if not re.fullmatch(r'[a-f0-9]{64}', digest):
+            raise ProductVideoUnavailable('Invalid approved video reference')
+        path = cache/(digest+'.mp4')
+
+        def open_verified_video():
+            if path.resolve().parent != cache or not path.is_file():
+                raise ProductVideoUnavailable('Approved video not found')
+            with path.open('rb') as stream:
+                body = stream.read(24 * 1024 * 1024 + 1)
+            if not 0 < len(body) <= 24 * 1024 * 1024 or hashlib.sha256(body).hexdigest() != digest:
+                raise ProductVideoUnavailable('Approved video content no longer matches')
+            return body
+
+        try:
+            body = await asyncio.to_thread(open_verified_video)
+        except OSError as exc:
+            raise ProductVideoUnavailable('Could not read approved video') from exc
+        await self._check_message_rate_limit(chat_id)
+        await self._wait_for_rate_limit()
+        entity = await self.client.get_entity(chat_id)
+        await self._ensure_may_write(entity)
+        source = await self.client.get_messages(entity, ids=reply_to)
+        if (source is None or source.id != reply_to or source.out is not False
+                or source.chat_id != utils.get_peer_id(entity)):
+            raise SendRefusedError('Product video requires a verified incoming message')
+        with io.BytesIO(body) as video:
+            video.name = 'product.mp4'
+            result = await self.client.send_file(
+                entity, video, caption=caption, reply_to=reply_to, parse_mode=None,
+                force_document=False, supports_streaming=True,
+                attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
+            )
+        message_id = getattr(result, 'id', None)
+        if type(message_id) is not int or message_id <= 0:
+            raise RuntimeError('Telegram video send outcome uncertain')
+        return {'message_id': message_id}
+
     async def send_photo_album(self, chat_id, file_paths, caption='', reply_to=None):
         """One album submission; ambiguous failures must never trigger a blind resend."""
         chat_id,error=validate_ids('chat_id',chat_id)
@@ -1423,14 +1577,26 @@ class TelegramCore:
             if (p.parent!=cache or not re.fullmatch(r'[a-f0-9]{64}\.(jpg|png)',p.name)
                     or not p.is_file() or not 0<p.stat().st_size<=8*1024*1024):
                 raise ValueError('Invalid prepared product photo')
-        await self._check_message_rate_limit(chat_id)
-        await self._wait_for_rate_limit()
-        entity=await self.client.get_entity(chat_id)
-        await self._ensure_may_write(entity)
-        # A list is the Telethon album API; only the first item receives a caption.
-        result=await self.client.send_file(entity,[str(p) for p in paths],
-            caption=[caption]+['']*(len(paths)-1),reply_to=reply_to,
-            parse_mode=None,force_document=False)
+        # Decode every image before uploading any: extension and file size are insufficient.
+        prepared=[]
+        try:
+            for path in paths:
+                prepared.append(await asyncio.to_thread(prepare_photo,path))
+            await self._check_message_rate_limit(chat_id)
+            await self._wait_for_rate_limit()
+            entity=await self.client.get_entity(chat_id)
+            await self._ensure_may_write(entity)
+            # Up to five files fit one album. Telethon uploads all media before sending it.
+            try:
+                result=await self.client.send_file(entity,prepared,
+                    caption=[caption]+['']*(len(paths)-1),reply_to=reply_to,
+                    parse_mode=None,force_document=False)
+            except ImageProcessFailedError as exc:
+                if isinstance(exc.request,functions.messages.UploadMediaRequest):
+                    raise PhotoAlbumRejected('Telegram rejected an image before album delivery') from exc
+                raise
+        finally:
+            for photo in prepared:photo.close()
         messages=result if isinstance(result,(list,tuple)) else [result]
         ids=[getattr(m,'id',None) for m in messages]
         groups={getattr(m,'grouped_id',None) for m in messages}

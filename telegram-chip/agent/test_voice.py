@@ -23,6 +23,8 @@ class VoiceTests(unittest.TestCase):
         self.downloads=[]
         def download(chat,mid,path):self.downloads.append(path);path.write_bytes(b'OggSfixture')
         self.chip.download_voice=download
+        self.played=[]
+        self.chip.mark_voice_played=lambda chat,mid:self.played.append((chat,mid))
         self.transcription=patch('bridge.transcribe',return_value='Мне нужны чёрные коврики для BMW X7.')
         self.transcribe=self.transcription.start();self.addCleanup(self.transcription.stop)
     def test_captionless_voice_transcribed_remembered_and_temporary_audio_removed(self):
@@ -67,6 +69,68 @@ class VoiceTests(unittest.TestCase):
         self.feed([voice(1)]);self.worker.tick()
         self.assertEqual(self.worker.db.execute('SELECT count(*) FROM conversation_resets').fetchone()[0],0)
         self.assertIn('/reset',self.model.calls[0][1])
+    def test_played_after_transcription_once_and_persists_across_restart(self):
+        self.config['mark_read_enabled']=True
+        self.chip.mark_read=lambda *a:None
+        def played(chat,mid):
+            self.assertEqual(self.transcribe.call_count,1)
+            self.assertTrue(self.worker.db.execute('SELECT transcript FROM conversation_audio').fetchone()[0])
+            self.played.append((chat,mid))
+        self.chip.mark_voice_played=played
+        self.feed([voice(1)]);self.worker.tick();self.worker.tick()
+        self.worker.db.close();self.worker=self.create_worker();self.worker.tick()
+        self.assertEqual(self.played,[(11,1)])
+    def test_failed_played_receipt_retries_after_reply_without_retranscription(self):
+        self.config['mark_read_enabled']=True;self.chip.mark_read=lambda *a:None
+        def fail(*a):raise TimeoutError()
+        self.chip.mark_voice_played=fail
+        self.feed([voice(1)]);self.worker.tick();self.worker.tick()
+        self.assertEqual(len(self.chip.sent),1)
+        self.assertIsNone(self.worker.db.execute('SELECT played_at FROM conversation_audio').fetchone()[0])
+        self.chip.mark_voice_played=lambda chat,mid:self.played.append((chat,mid))
+        self.now=1059;self.worker.tick();self.assertEqual(self.played,[])
+        self.now=1060;self.worker.tick();self.assertEqual(self.played,[(11,1)])
+        self.transcribe.assert_called_once();self.assertEqual(len(self.chip.sent),1)
+    def test_failed_transcription_never_marked_played(self):
+        self.config['mark_read_enabled']=True;self.chip.mark_read=lambda *a:None
+        self.transcribe.side_effect=VoiceUnavailable('unavailable')
+        self.feed([voice(1)]);self.worker.tick();self.now=1100;self.worker.tick()
+        self.assertEqual(self.played,[])
+    def test_existing_audio_schema_migrates_without_losing_transcript(self):
+        self.feed([voice(1)]);self.worker.tick();self.worker.tick()
+        with self.worker.db:
+            self.worker.db.execute('ALTER TABLE conversation_audio DROP COLUMN played_at')
+            self.worker.db.execute('ALTER TABLE conversation_audio DROP COLUMN played_retry_at')
+        self.worker.db.close();self.config['mark_read_enabled']=True
+        self.worker=self.create_worker();self.worker.tick()
+        self.assertEqual(self.played,[(11,1)]);self.transcribe.assert_called_once()
+        self.assertEqual(len(self.chip.sent),1)
+    def test_early_played_receipt_persists_before_typing_and_transcription(self):
+        self.config.update(mark_read_enabled=True,typing_enabled=True,
+            reply_seconds_per_character=0.2,typing_delay_after_read_seconds=4)
+        events=[]
+        def read(chat,mid):
+            events.append(('read',self.now))
+            self.now+=2.0
+            events.append(('played',self.now))
+            return {'read_through_message_id':mid,'acknowledged':True,'read_at':1000.0,
+                    'played_message_id':mid,'played_at':1002.0}
+        self.chip.mark_read=read
+        self.chip.set_typing=lambda chat,active:events.append(('typing',self.now,active))
+        self.feed([voice(1)]);self.worker.tick()
+        self.assertEqual(events,[('read',1000),('played',1002.0)])
+        self.transcribe.assert_not_called()
+        self.assertEqual(self.worker.db.execute('SELECT played_at FROM conversation_audio').fetchone()[0],1002.0)
+        self.assertEqual(self.worker.db.execute('SELECT read_at FROM reply_jobs').fetchone()[0],1000.0)
+        self.now=1003;self.worker.tick();self.transcribe.assert_not_called()
+        self.now=1004;self.worker.tick();self.transcribe.assert_called_once()
+        self.assertIn(('typing',1004,True),events)
+        self.assertEqual(self.played,[])
+        self.worker=self.create_worker()
+        self.now=1100;self.worker.tick()
+        self.assertEqual(self.played,[])
+        self.assertEqual(self.transcribe.call_count,1)
+
     def test_owner_voice_does_not_invoke_owner_send_broker(self):
         self.worker.capture([{'chat_id':11,'messages':[voice(1)]}]);self.config['owner_id']=11
         row=self.worker.db.execute('SELECT * FROM reply_jobs').fetchone()
@@ -74,6 +138,11 @@ class VoiceTests(unittest.TestCase):
         network.assert_not_called()
 
 class TranscriptionTests(unittest.TestCase):
+    def test_playback_receipt_must_match_message(self):
+        for receipt in [{'acknowledged':False,'played_message_id':1},
+                        {'acknowledged':True,'played_message_id':2}]:
+            with patch.object(Chip,'call',return_value=json.dumps(receipt)):
+                with self.assertRaises(RuntimeError):Chip('http://localhost').mark_voice_played(11,1)
     def test_multipart_ogg_and_json_transcript(self):
         with helpers.TemporaryDirectory() as tmp:
             audio=Path(tmp)/'voice.ogg';audio.write_bytes(b'OggStest')

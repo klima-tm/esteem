@@ -14,6 +14,8 @@
   "state_db": "/root/projects/esteem/telegram-chip/agent/state/conversations.sqlite3",
   "model_timeout_seconds": 120,
   "poll_seconds": 3,
+  "sync_message_history": true,
+  "product_videos_enabled": false,
   "owner_id": 0,
   "control_token_file": "/root/projects/esteem/control/token"
 }

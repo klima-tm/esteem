@@ -6,6 +6,7 @@ running in Docker alongside the MCP server.
 """
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Optional, List, Union
 
@@ -15,6 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from telegram_core import telegram, MediaFetchError, FolderError, SendRefusedError, log_and_format_error
+from photo_upload import PhotoAlbumRejected
+from telegram_core import IncomingMessageMissing, ProductVideoUnavailable
 
 # ==================== Request/Response Models ====================
 
@@ -34,6 +37,16 @@ class SendFileRequest(BaseModel):
     parse_mode: Optional[str] = None
 
 
+class SendProductVideoRequest(BaseModel):
+    chat_id: int = Field(gt=0, strict=True)
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    caption: str = Field(min_length=1, max_length=900)
+    reply_to: int = Field(gt=0, strict=True)
+    duration: float = Field(ge=0.25, le=90)
+    width: int = Field(gt=0, le=2160, strict=True)
+    height: int = Field(gt=0, le=2160, strict=True)
+
+
 class SendPhotoAlbumRequest(BaseModel):
     chat_id: Union[int, str]
     file_paths: List[str] = Field(min_length=1, max_length=5)
@@ -43,6 +56,12 @@ class SendPhotoAlbumRequest(BaseModel):
 
 class MarkReadRequest(BaseModel):
     max_id: int = Field(gt=0, strict=True)
+    play_voice_after_read: bool = Field(False, strict=True)
+    capture_message: bool = Field(False, strict=True)
+
+
+class MessageSnapshotsRequest(BaseModel):
+    ids: List[int] = Field(min_length=1, max_length=50)
 
 
 class TypingRequest(BaseModel):
@@ -288,7 +307,21 @@ async def get_message(
 @app.post("/chats/{chat_id}/read", response_model=ApiResponse)
 async def mark_read(chat_id: str, request: MarkReadRequest):
     try:
-        result = await telegram.mark_read(chat_id, request.max_id)
+        options={'play_voice_after_read':True} if request.play_voice_after_read else {}
+        if request.capture_message:
+            options["capture_message"] = True
+        result = await telegram.mark_read(chat_id, request.max_id, **options)
+    except IncomingMessageMissing as exc:
+        raise HTTPException(status_code=404, detail="incoming_message_missing") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return ApiResponse(success=True, data=json.dumps(result))
+
+
+@app.post("/chats/{chat_id}/messages/{message_id}/voice-played", response_model=ApiResponse)
+async def mark_voice_played(chat_id: str, message_id: int):
+    try:
+        result = await telegram.mark_voice_played(chat_id, message_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return ApiResponse(success=True, data=json.dumps(result))
@@ -326,13 +359,26 @@ async def send_file(request: SendFileRequest):
     return make_response(result)
 
 
+@app.post("/messages/send-product-video", response_model=ApiResponse)
+async def send_product_video(request: SendProductVideoRequest):
+    try:
+        result = await telegram.send_product_video(**request.model_dump())
+    except ProductVideoUnavailable as exc:
+        raise HTTPException(status_code=422, detail={'code': 'product_video_unavailable', 'sent': False}) from exc
+    return ApiResponse(success=True, data=json.dumps(result))
+
+
 @app.post("/messages/send-photo-album", response_model=ApiResponse)
 async def send_photo_album(request: SendPhotoAlbumRequest):
     """Send up to five prepared product photos as one native Telegram album."""
-    result = await telegram.send_photo_album(
-        chat_id=request.chat_id, file_paths=request.file_paths,
-        caption=request.caption, reply_to=request.reply_to,
-    )
+    try:
+        result = await telegram.send_photo_album(
+            chat_id=request.chat_id, file_paths=request.file_paths,
+            caption=request.caption, reply_to=request.reply_to,
+        )
+    except PhotoAlbumRejected as exc:
+        logging.getLogger(__name__).warning('Photo album rejected before delivery: %s',exc,exc_info=True)
+        raise HTTPException(status_code=422, detail={'code':'photo_album_rejected','sent':False}) from exc
     return ApiResponse(success=True, data=json.dumps(result))
 
 
@@ -698,6 +744,19 @@ async def clear_draft(chat_id: str):
 
 # ==================== Poll Endpoints ====================
 
+@app.post("/chats/{chat_id}/message-snapshots", response_model=ApiResponse)
+async def message_snapshots(chat_id: int, request: MessageSnapshotsRequest):
+    if chat_id <= 0 or any(mid <= 0 for mid in request.ids):
+        raise HTTPException(status_code=422, detail="Positive private chat and message IDs required")
+    return ApiResponse(success=True, data=json.dumps(await telegram.message_snapshots(chat_id, request.ids),
+                                                    ensure_ascii=False))
+
+
+@app.get("/poll/dm-changes", response_model=ApiResponse)
+async def dm_changes(epoch: str = "", after: int = Query(0, ge=0)):
+    return ApiResponse(success=True, data=json.dumps(telegram.dm_changes(epoch, after), ensure_ascii=False))
+
+
 @app.get("/poll/new-dms", response_model=ApiResponse)
 async def poll_new_dms(
     since_ts: float = Query(..., description="Unix timestamp — return messages newer than this"),
@@ -742,7 +801,10 @@ async def handoff_group_events(after: int = Query(0, ge=0)):
         recent=await telegram.client.get_messages(entity,limit=1)
         return ApiResponse(success=True,data=json.dumps({'events':[],'latest':recent[0].id if recent else 0}))
     messages=await telegram.client.get_messages(entity,min_id=after,limit=100,reverse=True)
+    from media_info import incoming_voice_info
     events=[{'id':m.id,'group':group,'sender':m.sender_id,'out':m.out,'text':m.message or '',
+             'stamp':m.date.timestamp(),'author':getattr(m.sender,'first_name',None) or getattr(m.sender,'title',None) or str(m.sender_id),
+             'voice':incoming_voice_info(m.media),
              'reply_to':m.reply_to.reply_to_msg_id if m.reply_to else None} for m in messages]
     return ApiResponse(success=True,data=json.dumps({'events':events,'latest':events[-1]['id'] if events else after}))
 

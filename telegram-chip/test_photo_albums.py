@@ -1,5 +1,6 @@
 """Exercise the HTTP/native album contract without sending Telegram messages."""
 import asyncio
+from PIL import Image
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ class AlbumTests(unittest.TestCase):
         folder=base/'photos/state/photo-cache';folder.mkdir(parents=True)
         self.paths=[]
         for i in range(5):
-            p=folder/(f'{i:064x}'+'.jpg');p.write_bytes(b'\xff\xd8\xfffixture');self.paths.append(str(p))
+            p=folder/(f'{i:064x}'+'.jpg');Image.new('RGB',(32,32),'white').save(p);self.paths.append(str(p))
         self.filepatch=patch.object(tc,'__file__',str(base/'telegram-chip/telegram_core.py'))
         self.filepatch.start();self.addCleanup(self.filepatch.stop)
         self.core=object.__new__(tc.TelegramCore)
@@ -25,10 +26,19 @@ class AlbumTests(unittest.TestCase):
         self.core.client=SimpleNamespace(get_entity=AsyncMock(return_value='customer'),send_file=AsyncMock(
             return_value=[SimpleNamespace(id=10+i,grouped_id=77) for i in range(5)]))
     def test_five_sent_in_one_native_call_with_one_caption(self):
+        def inspect(entity,files,**kwargs):
+            self.assertEqual(entity,'customer')
+            for file in files:
+                with Image.open(file) as image:
+                    self.assertEqual(image.format,'JPEG');self.assertEqual(image.mode,'RGB')
+            return [SimpleNamespace(id=10+i,grouped_id=77) for i in range(5)]
+        self.core.client.send_file.side_effect=inspect
         result=asyncio.run(self.core.send_photo_album(11,self.paths,'Examples',9))
         self.assertEqual(result,{'message_ids':[10,11,12,13,14],'grouped_id':77})
-        self.core.client.send_file.assert_awaited_once_with('customer',self.paths,
-            caption=['Examples','','','',''],reply_to=9,parse_mode=None,force_document=False)
+        self.core.client.send_file.assert_awaited_once()
+        call=self.core.client.send_file.call_args
+        self.assertEqual(call.kwargs,dict(caption=['Examples','','','',''],reply_to=9,parse_mode=None,force_document=False))
+        self.assertTrue(all(file.closed for file in call.args[1]))
         self.core._ensure_may_write.assert_awaited_once_with('customer')
     def test_single_remaining_photo(self):
         self.core.client.send_file.return_value=[SimpleNamespace(id=10,grouped_id=None)]
@@ -61,5 +71,27 @@ class AlbumTests(unittest.TestCase):
             handler.assert_awaited_once()
             bad=client.post('/messages/send-photo-album',json={'chat_id':11,'file_paths':self.paths+self.paths[:1]})
             self.assertEqual(bad.status_code,422)
+
+    def test_invalid_image_fails_before_any_telegram_call(self):
+        Path(self.paths[-1]).write_bytes(b'not an image')
+        with self.assertRaises(tc.PhotoAlbumRejected):asyncio.run(self.core.send_photo_album(11,self.paths))
+        self.core.client.get_entity.assert_not_called()
+        self.core.client.send_file.assert_not_called()
+
+    def test_known_upload_rejection_is_safe_but_send_failure_is_uncertain(self):
+        upload=tc.functions.messages.UploadMediaRequest(peer='customer',media=None)
+        send=tc.functions.messages.SendMultiMediaRequest(peer='customer',multi_media=[])
+        for request,exception in [(upload,tc.PhotoAlbumRejected),(send,tc.ImageProcessFailedError)]:
+            self.core.client.send_file.reset_mock()
+            self.core.client.send_file.side_effect=tc.ImageProcessFailedError(request=request)
+            with self.assertRaises(exception):asyncio.run(self.core.send_photo_album(11,self.paths))
+            self.core.client.send_file.assert_awaited_once()
+
+    def test_http_rejection_has_explicit_no_delivery_contract(self):
+        client=TestClient(api.app)
+        with patch.object(api.telegram,'send_photo_album',AsyncMock(side_effect=tc.PhotoAlbumRejected())):
+            r=client.post('/messages/send-photo-album',json={'chat_id':11,'file_paths':self.paths})
+        self.assertEqual(r.status_code,422)
+        self.assertEqual(r.json()['detail'],{'code':'photo_album_rejected','sent':False})
 
 if __name__=='__main__':unittest.main()

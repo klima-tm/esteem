@@ -19,6 +19,7 @@ MODELS = set('lusso corsa corsamini corsapro martello diamante elegantemini eleg
 MATERIALS = set('leather alcantara wool velour carbon exotic'.split())
 COLORS = set('red black blue purple yellow white grey green orange brown pink'.split())
 EXCLUDED = {'ai', 'before', 'china', 'design', 'template'}
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.dng'}
 GUIDANCE = '''Product photos are available from the existing Dropbox tags, not from web search.
 Only request photos when the customer asks to see products/examples/photos or accepts an offer to see them; use the conversation to resolve follow-ups. Do not send photos for unrelated questions, image-input tests, or a refusal.
 Use all explicit product constraints from the request/context; never silently drop a requested model, make, material or color. At least one product tag is required. If the product is unclear, ask a concise question instead of searching.
@@ -80,7 +81,7 @@ class DropboxPhotos:
             return token['access_token']
 
     def rpc(self, route, payload):
-        if route not in {'files/search_v2','files/search/continue_v2','files/tags/get','files/get_metadata'}:
+        if route not in {'files/search_v2','files/search/continue_v2','files/tags/get','files/get_metadata','files/list_folder'}:
             raise PhotoError('Unsupported Dropbox operation')
         req = Request('https://api.dropboxapi.com/2/'+route, data=json.dumps(payload).encode(),
                       headers={'Authorization':'Bearer '+self.token(), 'Content-Type':'application/json'})
@@ -96,7 +97,7 @@ class DropboxPhotos:
         return {row['path'].lower():{x['tag_text'] for x in row.get('tags',[]) if x.get('.tag')=='user_generated_tag'}
                 for row in data['paths_to_tags']}
 
-    def search(self, tags, count=3, exclude_ids=()):
+    def search(self, tags, count=3, exclude_ids=(), *, extensions=IMAGE_EXTENSIONS):
         tags = clean_tags(tags)
         if type(count) is not int or not 1 <= count <= 5: raise PhotoError('Select 1–5 photos')
         excluded = set(exclude_ids)
@@ -111,7 +112,7 @@ class DropboxPhotos:
             for match in data.get('matches',[]):
                 m = match.get('metadata',{}); m = m.get('metadata',m)
                 if (m.get('.tag') == 'file' and in_root(m.get('path_display')) and m.get('id') not in seen
-                        and Path(m.get('name','')).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.heic','.heif','.dng'}
+                        and Path(m.get('name','')).suffix.lower() in extensions
                         and m.get('id') not in excluded and m.get('is_downloadable',True)):
                     seen.add(m['id']); files.append(m)
             actual = self.tags_for(files)

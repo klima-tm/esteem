@@ -35,6 +35,33 @@ class ContinuationTests(unittest.TestCase):
         self.job(11,1,'sent','id:a')
         self.worker.generate_reply({'chat_id':11,'message_id':2,'text':'More please'})
         self.assertEqual(self.model.reply_for_contact.call_args.kwargs['photo_context']['exclude_ids'],['id:a'])
+    def test_receipt_preserves_each_album_item_and_legacy_notes_stay_out_of_model_context(self):
+        photos = [{'path': '/expired/1.jpg', 'id': '1', 'tags': ['mats']},
+                  {'path': '/expired/2.jpg', 'id': '2', 'tags': ['mats']}]
+        album = lib.pack_reply('Examples', photos, visual_notes='Unverified old caption notes')
+        self.worker.chip = Mock()
+        self.worker.chip.incoming.return_value = []
+        self.worker.chip.send_album.return_value = [80, 81]
+        self.model.reply_for_contact.return_value = album
+        self.worker.capture([{'chat_id': 11, 'messages': [
+            {'msg_id': 10, 'date': '1970-01-01T00:16:40+00:00', 'text': 'Examples?', 'out': False}
+        ]}])
+        self.worker.tick()
+        context = self.worker.photo_review_context(11, 90, quoted_id=80)
+        self.assertEqual(context['quoted_photo'], {'album_id': '81', 'photo_number': 1})
+        self.assertEqual([photo['telegram_message_id'] for photo in context['albums']['81']['photos']], [80,81])
+        self.assertNotIn('Unverified old caption notes', str(self.worker.history(11)))
+
+    def test_legacy_album_recovery_uses_only_its_telegram_group(self):
+        self.worker.chip = Mock()
+        self.worker.chip.snapshots.return_value = {
+            77: {'grouped_id': 7, 'image': True, 'out': True},
+            78: {'grouped_id': 8, 'image': True, 'out': True},
+            81: {'grouped_id': 7, 'image': True, 'out': True},
+        }
+        self.assertEqual(self.worker.legacy_album_ids(11, 81, 2), [77,81])
+        self.assertEqual(self.worker.chip.snapshots.call_args.args[0], 11)
+
     def test_model_requests_five_and_keeps_exact_search_tags(self):
         model=CodexChat({'product_photos_enabled':True})
         tags=['mats','mercedes','gclass','black']
@@ -44,7 +71,7 @@ class ContinuationTests(unittest.TestCase):
             result=model.reply_for_contact([],'More please','telegram',0,photo_context=context)
         prepare.assert_called_once_with(tags,5,exclude_ids=['id:old'])
         inspect.assert_called_once()
-        self.assertIn('Photo 1: black mat',lib.history_text(result))
+        self.assertNotIn('Photo 1: black mat',lib.history_text(result))
         self.assertIn(json.dumps(tags),reply.call_args.kwargs['tool_result'])
         self.assertEqual(json.loads(result[len(lib.PREFIX):])['search_tags'],tags)
     def test_exhausted_search_uses_truthful_fallback(self):
