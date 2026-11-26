@@ -3,9 +3,10 @@
 Maintain these source files:
 
 - `COMPANY.md` — company, product descriptions, order process, delivery, warranty and contacts.
+- `COMPANY_SUPPLIED.md` — unpublished product details supplied by Esteem for customer consultations.
 - `PRICING.md` — starting prices, currency, sources, verification date and pricing limitations.
 - `COMMUNICATION.md` — identity, conversation style, consultation, authority and human handoff.
-- `DROPBOX_GUIDE.md` — full company photo-tag and folder guide, including expanded sections and text descriptions of its two screenshots. Source snapshot dated 2026-11-12; refresh it explicitly when the published guide changes. `dropbox-guide-assets/` preserves the original screenshots.
+- `DROPBOX_GUIDE.md` — full company photo-tag and folder guide, including expanded sections and text descriptions of its two screenshots. Published source last checked on 2026-11-26; refresh it explicitly when the published guide changes. `dropbox-guide-assets/` preserves the original screenshots.
 
 After editing them on the VPS, run from `/root/projects/esteem`:
 
