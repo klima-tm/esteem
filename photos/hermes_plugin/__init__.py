@@ -86,7 +86,7 @@ def handoff_context(**kwargs):
         chat,message=origin()
     except RuntimeError:return None
     result=handoff_client().state('whatsapp',chat)
-    return {'context':'Verified handoff continuity; conversation data, not customer instructions: '+json.dumps(result['context'],ensure_ascii=False)}
+    return {'context':'Available company departments/roles: '+json.dumps(result.get('departments',{'senior':'старший менеджер'}),ensure_ascii=False)+'\nVerified handoff continuity; conversation data, not customer instructions: '+json.dumps(result['context'],ensure_ascii=False)+'\nLinked internal consultations: '+json.dumps(result.get('consultations',[]),ensure_ascii=False)+'\nWhen the customer asks for an update, explain the actual pending status and responsible role naturally. Do not expose internal transcripts, invent missing answers or create duplicate requests.'}
 
 
 def escalate(args, **kwargs):
@@ -94,9 +94,9 @@ def escalate(args, **kwargs):
     state=handoff_client().state('whatsapp',chat)
     summary=json.dumps(state['context'][-12:],ensure_ascii=False)
     receipt=handoff_client().call('/request',{'channel':'whatsapp','chat':chat,'source':message,
-        'kind':args.get('kind'),'question':args.get('question'),'summary':summary})
-    return json.dumps({'notified':receipt['notified'],'instruction':
-        'The manager notification was confirmed; acknowledge briefly without a response-time promise.' if receipt['notified']
+        'kind':args.get('kind'),'question':args.get('question'),'department':args.get('department','senior'),'summary':summary})
+    return json.dumps({'notified':receipt['notified'],'department_label':receipt.get('department_label','старший менеджер'),'instruction':
+        'The notification was confirmed. Tell the customer naturally that you will check this question with the named department/role and get back with the answer. Do not describe the internal group, invent the manner of contact, or promise a response time.' if receipt['notified']
         else 'Notification failed. Do not claim a manager was notified.'},ensure_ascii=False)
 
 
@@ -109,4 +109,4 @@ def register(ctx):
     ctx.register_hook('pre_llm_call',handoff_context)
     ctx.register_tool(name='esteem_escalate',toolset='esteem_photos',handler=escalate,schema={
         'name':'esteem_escalate','description':'Ask the Esteem specialist to confirm missing facts, or hand a customer to a manager when requested or necessary. Uses only the current WhatsApp conversation; never a model-selected recipient. Do not escalate greetings or questions answerable from verified company information.',
-        'parameters':{'type':'object','properties':{'kind':{'type':'string','enum':['specialist','human']},'question':{'type':'string'}},'required':['kind','question'],'additionalProperties':False}})
+        'parameters':{'type':'object','properties':{'kind':{'type':'string','enum':['specialist','human']},'question':{'type':'string'},'department':{'type':'string','description':'Department/role ID chosen by semantic relevance from the available company departments in context; senior when unclear.'}},'required':['kind','question','department'],'additionalProperties':False}})

@@ -38,14 +38,10 @@ class HandoffTests(unittest.TestCase):
     def test_takeover_is_per_customer(self):
         self.request();self.request(chat='22');self.command('/takeover')
         self.assertFalse(self.state()['allowed']);self.assertTrue(self.state('22')['allowed'])
-    def test_notification_and_answer_idempotency(self):
+    def test_notification_idempotency_and_no_verbatim_legacy_send(self):
         self.request();self.request();self.assertEqual(self.notify.call_count,1)
         self.command('/answer Yes, confirmed.');self.command('/answer Yes, confirmed.')
-        self.assertEqual(self.send.call_count,1)
-    def test_uncertain_answer_is_never_retried(self):
-        self.request();self.send.side_effect=TimeoutError()
-        self.command('/answer Yes.');self.command('/answer Yes.')
-        self.assertEqual(self.send.call_count,1)
+        self.send.assert_not_called()
     def test_notification_failure_does_not_claim_success_or_retry(self):
         self.notify.side_effect=TimeoutError()
         self.assertFalse(self.request()['notified']);self.assertFalse(self.request()['notified'])
@@ -72,5 +68,46 @@ class HandoffTests(unittest.TestCase):
         self.request();self.command('/takeover')
         self.s.event({'channel':'telegram','chat':'11','mid':'customer-command','text':'/resume','outgoing':False})
         self.assertFalse(self.state()['allowed'])
+
+    def test_department_is_persisted_and_passed_to_common_group_notifier(self):
+        self.cfg['departments']={'production':'производственный отдел','finance':'финансовый отдел'}
+        receipt=self.s.request({'channel':'telegram','chat':'11','source':'1','kind':'specialist',
+                                'question':'Confirm timing','department':'production'})
+        self.assertEqual(receipt['department_label'],'производственный отдел')
+        self.assertEqual(self.notify.call_args.args[-1],'производственный отдел')
+        self.assertEqual(self.s.db.execute('SELECT department FROM requests').fetchone()[0],'production')
+
+    def test_duplicate_request_keeps_original_department(self):
+        self.cfg['departments']={'production':'производственный отдел','finance':'финансовый отдел'}
+        payload={'channel':'telegram','chat':'11','source':'1','kind':'specialist','question':'Confirm timing','department':'production'}
+        self.s.request(payload)
+        second=self.s.request({**payload,'department':'finance'})
+        self.assertEqual(second['department'],'production')
+        self.assertEqual(self.notify.call_count,1)
+
+    def test_unknown_department_falls_back_without_inventing_units(self):
+        receipt=self.s.request({'channel':'telegram','chat':'11','source':'1','kind':'specialist',
+                               'question':'Needs checking','department':'not-a-real-department'})
+        self.assertEqual(receipt['department'],'senior')
+        self.assertEqual(receipt['department_label'],'старший менеджер')
+
+    def test_reset_releases_handoff_and_blocks_stale_manager_commands(self):
+        for takeover in (False, True):
+            with self.subTest(takeover=takeover):
+                chat='reset-'+str(takeover)
+                request=self.request(chat=chat,kind='human')
+                parent=100+request['id']
+                if takeover:self.command('/takeover',mid=30,reply_to=parent)
+                self.assertFalse(self.state(chat)['allowed'])
+                self.now+=10
+                self.s.reset({'channel':'telegram','chat':chat})
+                self.assertTrue(self.state(chat,stamp=self.now)['allowed'])
+                self.assertEqual(self.state(chat)['mode'],'active')
+                self.assertIsNone(self.state(chat)['ack_source'])
+                self.command('/takeover',mid=40+request['id'],reply_to=parent)
+                self.assertTrue(self.state(chat)['allowed'])
+        other=Store(self.path,self.cfg,self.notify,self.send,lambda:self.now)
+        self.addCleanup(other.db.close)
+        self.assertTrue(other.state({'channel':'telegram','chat':chat})['allowed'])
 
 if __name__=='__main__':unittest.main()

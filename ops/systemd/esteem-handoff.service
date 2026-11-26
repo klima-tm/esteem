@@ -13,6 +13,6 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/root/projects/esteem/control/state
+ReadWritePaths=/root/projects/esteem/control/state /root/.codex
 [Install]
 WantedBy=multi-user.target

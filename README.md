@@ -15,7 +15,7 @@ Experimental AI sales agent for website inquiries, with Telegram personal-accoun
 | `ops/` | Systemd service definitions and dependency compatibility patch |
 | `profiles/` | Manually maintained contact profile templates |
 
-The shared runtime identity is `AGENT.md`, generated from `knowledge/COMMUNICATION.md`, `knowledge/COMPANY.md`, `knowledge/PRICING.md` and `knowledge/DROPBOX_GUIDE.md`. Edit these source files, then run `python3 ops/build_identity.py --reload`; use `--check` to verify consistency. Conversation histories remain separate per channel. Telegram and MAX use rolling summaries plus recent messages; WhatsApp uses Hermes session history/compression. Owner identity is selected by verified platform ID and a protected profile file, never a username or a claim inside a message.
+The shared runtime identity is `AGENT.md`, generated from `knowledge/COMMUNICATION.md`, `knowledge/COMPANY.md`, `knowledge/COMPANY_SUPPLIED.md`, `knowledge/PRICING.md` and `knowledge/DROPBOX_GUIDE.md`. Edit these source files, then run `python3 ops/build_identity.py --reload`; use `--check` to verify consistency. Conversation histories remain separate per channel. Telegram and MAX use rolling summaries plus recent messages; WhatsApp uses Hermes session history/compression. Owner identity is selected by verified platform ID and a protected profile file, never a username or a claim inside a message.
 
 ## Runtime and configuration
 
@@ -65,14 +65,14 @@ Run shared checks with `(cd photos && python3 -m unittest test_product_photos)` 
 ## Checks
 
 ```sh
-(cd control && python3 -m unittest test_control test_adapters test_owner_llm test_conversation_memory)
+PYTHONPATH=control python3 -m unittest discover -s control/tests
 (cd telegram-chip/agent && python3 -m unittest test_bridge test_reset test_photos)
 (cd max && .venv/bin/python -m unittest test_auto_reply)
 (cd test-form && python3 -m unittest test_flow)
 (cd hermes/scripts/whatsapp-bridge && node --test *.test.mjs)
 ```
 
-Some control tests inspect configured owner profiles; initialize your private runtime configuration before running them. `check_live_interpreter.py` and `check_memory_integration.py` are explicit live-model checks and may use your model subscription. Unit tests use fake sending functions; do not substitute real senders into tests.
+Some control tests inspect configured owner profiles; initialize your private runtime configuration before running them. See [control/README.md](control/README.md) for the folder layout and optional checks. Unit tests use fake sending functions; do not substitute real senders into tests.
 
 ## Dependencies and licenses
 
