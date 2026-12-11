@@ -22,6 +22,9 @@ class ConsultationStore(Store):
         CREATE TABLE IF NOT EXISTS team_jobs(request_id INTEGER PRIMARY KEY,status TEXT,due REAL,attempts INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS consultation_deliveries(
           key TEXT PRIMARY KEY,request_id INTEGER,revision INTEGER,channel TEXT,chat TEXT,text TEXT,status TEXT,receipt TEXT);
+        CREATE TABLE IF NOT EXISTS request_followups(
+          id INTEGER PRIMARY KEY,request_id INTEGER,channel TEXT,chat TEXT,source TEXT,kind TEXT,question TEXT,
+          department TEXT,status TEXT,group_mid INTEGER,created REAL,UNIQUE(channel,chat,source));
         UPDATE consultation_deliveries SET status='uncertain' WHERE status='sending';
         UPDATE team_jobs SET status='received' WHERE status='working';
         ''')
@@ -30,6 +33,11 @@ class ConsultationStore(Store):
             if col not in cols:self.db.execute('ALTER TABLE requests ADD COLUMN '+col+' '+decl)
         if 'audience' not in {r[1] for r in self.db.execute('PRAGMA table_info(consultation_deliveries)')}:
             self.db.execute("ALTER TABLE consultation_deliveries ADD COLUMN audience TEXT NOT NULL DEFAULT 'customer'")
+        if 'covers' not in {r[1] for r in self.db.execute('PRAGMA table_info(consultation_deliveries)')}:
+            # Question ids resolved by a customer message. Older answers always covered the whole request.
+            self.db.execute("ALTER TABLE consultation_deliveries ADD COLUMN covers TEXT NOT NULL DEFAULT '[]'")
+            self.db.execute("UPDATE consultation_deliveries SET covers='[0]' WHERE audience='customer'")
+        for (fid,) in self.db.execute("SELECT id FROM request_followups WHERE status='sending'").fetchall():self._mark_followup(fid,'uncertain')
         self.db.execute('INSERT OR IGNORE INTO thread_links SELECT group_mid,id FROM requests WHERE group_mid IS NOT NULL')
         self.db.commit()
 
@@ -40,8 +48,29 @@ class ConsultationStore(Store):
             reset=self.db.execute('SELECT value FROM meta WHERE key=?',('context_reset:'+channel+':'+chat,)).fetchone()
             rows=self.db.execute("SELECT * FROM requests WHERE channel=? AND chat=? AND created>? ORDER BY id DESC LIMIT 3",(channel,chat,reset[0] if reset else 0)).fetchall()
             result['consultations']=[{'id':r['id'],'department':self.departments().get(r['department'],'старший менеджер'),
-                'question':r['question'],'status':r['status'],'team_history':self.thread(r['id'])[-16:]} for r in rows]
+                'question':r['question'],'status':r['status'],
+                # A finished discussion has nothing pending, even if staff replied to the customer themselves.
+                'questions':[{'question':q['question'],'kind':q['kind'],'department':q['department'],'posted_to_team':q['posted_to_team'],
+                    'pending':r['status'] not in ('answered','closed') and not q['answered']} for q in self.questions(r['id'])],
+                'team_history':self.thread(r['id'])[-16:]} for r in rows]
+            if result['mode']=='waiting_human':
+                ack=self.db.execute('''SELECT f.source FROM request_followups f JOIN requests r ON r.id=f.request_id
+                    WHERE f.channel=? AND f.chat=? AND f.kind='human' AND f.status='sent'
+                    AND r.status IN ('notified','discussing') ORDER BY f.id DESC LIMIT 1''',(channel,chat)).fetchone()
+                if ack:result['ack_source']=ack[0]
             return result
+
+    def questions(self,rid):
+        # Id 0 is the original question; later ones use their follow-up id.
+        # Only a confirmed customer message can mark a question as answered.
+        r=self.db.execute('SELECT * FROM requests WHERE id=?',(rid,)).fetchone()
+        covered={q for (ids,) in self.db.execute("""SELECT covers FROM consultation_deliveries
+            WHERE request_id=? AND audience='customer' AND status='sent'""",(rid,)) for q in json.loads(ids)}
+        later=self.db.execute("SELECT * FROM request_followups WHERE request_id=? AND status IN ('sent','uncertain') ORDER BY id",(rid,))
+        return [{'id':qid,'kind':q['kind'],'question':q['question'],
+                 'department':self.departments().get(q['department'],'старший менеджер'),
+                 'posted_to_team':q['group_mid'] is not None,'answered':qid in covered}
+                for qid,q in [(0,r),*((f['id'],f) for f in later)]]
 
     def reset(self,p):
         channel,chat=self.identity(p)
@@ -76,7 +105,7 @@ class ConsultationStore(Store):
         with self.lock:
             r=self.db.execute('SELECT * FROM requests WHERE id=?',(rid,)).fetchone()
             if not r:raise ValueError('Unknown request')
-            r=dict(r);team=self.thread(rid)
+            r=dict(r);team=self.thread(rid);questions=self.questions(rid)
             delivered=[dict(x) for x in self.db.execute("SELECT revision,text,receipt FROM consultation_deliveries WHERE request_id=? AND status='sent' AND audience='customer' ORDER BY rowid DESC LIMIT 5",(rid,))]
             central=super().state({'channel':r['channel'],'chat':r['chat']})['context']
         try:initial=json.loads(r['summary'])
@@ -105,7 +134,7 @@ class ConsultationStore(Store):
                     native = native[-40:]
         except sqlite3.Error:LOG.warning('Native history temporarily unavailable')
         return {'request_id':rid,'revision':r['revision'],'department':self.departments().get(r['department'],'старший менеджер'),
-                'question':r['question'],'initial_context':initial,'customer_history':native or central,
+                'question':r['question'],'questions':questions,'initial_context':initial,'customer_history':native or central,
                 'team_history':team,'available_photos':json.loads(r['photos_json']),'previous_deliveries':delivered[::-1]}
 
     def request(self,p):
@@ -115,16 +144,25 @@ class ConsultationStore(Store):
         if not question:raise ValueError('Empty question')
         department=p.get('department','senior')
         if department not in self.departments():department='senior'
+        summary=p.get('summary','')
+        if not isinstance(summary,str) or len(summary)>80000:raise ValueError('Context too large')
+        photos=p.get('photos',[])
+        if not isinstance(photos,list) or len(photos)>5:raise ValueError('Invalid photos')
         with self.lock:
-            r=self.db.execute("SELECT * FROM requests WHERE channel=? AND chat=? AND (status IN ('notifying','notified','discussing','taken','uncertain') OR source=?) ORDER BY id DESC LIMIT 1",(channel,chat,source)).fetchone()
+            # The same customer message never posts twice, even if the model words its question differently.
+            r=self.db.execute('SELECT * FROM requests WHERE channel=? AND chat=? AND source=?',(channel,chat,source)).fetchone()
             if r:return self.receipt(r)
-            summary=p.get('summary','')
-            if not isinstance(summary,str) or len(summary)>80000:raise ValueError('Context too large')
-            photos=p.get('photos',[])
-            if not isinstance(photos,list) or len(photos)>5:raise ValueError('Invalid photos')
-            with self.db:
-                cur=self.db.execute("INSERT INTO requests(channel,chat,source,kind,question,summary,status,created,department,photos_json) VALUES(?,?,?,?,?,?,'notifying',?,?,?)",(channel,chat,source,kind,question,summary,self.clock(),department,json.dumps(photos,ensure_ascii=False)))
-                rid=cur.lastrowid
+            f=self.db.execute('SELECT * FROM request_followups WHERE channel=? AND chat=? AND source=?',(channel,chat,source)).fetchone()
+            if f:return self.followup_receipt(f)
+            r=self.db.execute("SELECT * FROM requests WHERE channel=? AND chat=? AND status IN ('notifying','notified','discussing','taken','uncertain') ORDER BY id DESC LIMIT 1",(channel,chat)).fetchone()
+            if r:
+                with self.db:
+                    fid=self.db.execute("INSERT INTO request_followups(request_id,channel,chat,source,kind,question,department,status,created) VALUES(?,?,?,?,?,?,?,'sending',?)",(r['id'],channel,chat,source,kind,question,department,self.clock())).lastrowid
+            else:
+                with self.db:
+                    cur=self.db.execute("INSERT INTO requests(channel,chat,source,kind,question,summary,status,created,department,photos_json) VALUES(?,?,?,?,?,?,'notifying',?,?,?)",(channel,chat,source,kind,question,summary,self.clock(),department,json.dumps(photos,ensure_ascii=False)))
+                    rid=cur.lastrowid
+        if r:return self._post_followup(fid,r,summary,photos)
         try:result=self.notify(rid,channel,chat,question,summary,photos,self.departments()[department])
         except Exception:
             with self.lock,self.db:self.db.execute("UPDATE requests SET status='uncertain' WHERE id=?",(rid,))
@@ -139,6 +177,47 @@ class ConsultationStore(Store):
                     self.db.execute('INSERT OR IGNORE INTO team_messages VALUES(?,?,?,?,?,?,NULL)',(mid,rid,'agent','Esteem',self.clock(),result['text']))
                     for attached in result.get('attachments',[]):self.db.execute('INSERT OR IGNORE INTO thread_links VALUES(?,?)',(attached,rid))
         with self.lock:return self.receipt(self.db.execute('SELECT * FROM requests WHERE id=?',(rid,)).fetchone())
+
+    def _mark_followup(self,fid,status,mid=None):
+        # A new revision makes any answer being drafted right now take this question into account.
+        self.db.execute('UPDATE requests SET revision=revision+1 WHERE id=(SELECT request_id FROM request_followups WHERE id=?)',(fid,))
+        self.db.execute('UPDATE request_followups SET status=?,group_mid=? WHERE id=?',(status,mid,fid))
+
+    def followup_receipt(self,f):
+        department=f['department'] if f['department'] in self.departments() else 'senior'
+        return {'id':f['request_id'],'notified':f['status']=='sent','department':department,
+                'department_label':self.departments()[department]}
+
+    def _post_followup(self,fid,r,summary,photos):
+        # One discussion per customer: staff replies are accepted only on the latest request,
+        # so a second request would cut off answers to the first.
+        rid=r['id']
+        with self.lock:f=self.db.execute('SELECT * FROM request_followups WHERE id=?',(fid,)).fetchone()
+        # If the first post was never confirmed, the team may not have seen it: restate it here.
+        restate=r['status']=='uncertain' and r['group_mid'] is None
+        try:
+            result=self.notify(rid,f['channel'],f['chat'],f['question'],summary,photos,self.followup_receipt(f)['department_label'],
+                               followup={'kind':f['kind'],'reply_to':r['group_mid'],'restate_original':restate})
+        except Exception:
+            with self.lock,self.db:self._mark_followup(fid,'uncertain')
+            LOG.exception('Follow-up notification failed or uncertain for request %s; no blind retry',rid)
+        else:
+            mid=result['message_id'] if isinstance(result,dict) else result
+            with self.lock,self.db:
+                self.db.execute('INSERT OR IGNORE INTO thread_links VALUES(?,?)',(mid,rid))
+                if isinstance(result,dict):
+                    self.db.execute('INSERT OR IGNORE INTO team_messages VALUES(?,?,?,?,?,?,NULL)',(mid,rid,'agent','Esteem',self.clock(),result['text']))
+                    for attached in result.get('attachments',[]):self.db.execute('INSERT OR IGNORE INTO thread_links VALUES(?,?)',(attached,rid))
+                self._mark_followup(fid,'sent',mid)
+                reset=self.db.execute('SELECT value FROM meta WHERE key=?',('context_reset:'+f['channel']+':'+f['chat'],)).fetchone()
+                if not (reset and reset[0]>=f['created']):
+                    # The discussion may have been answered or closed while this was being posted.
+                    self.db.execute("UPDATE requests SET status='notified' WHERE id=? AND status IN ('answered','closed')",(rid,))
+                    if restate:self.db.execute("UPDATE requests SET status='notified',group_mid=COALESCE(group_mid,?) WHERE id=? AND status='uncertain'",(mid,rid))
+                    self.db.execute('''INSERT INTO conversations(channel,chat,mode) VALUES(?,?,?) ON CONFLICT(channel,chat) DO UPDATE
+                        SET mode=CASE WHEN mode='human' OR (mode='waiting_human' AND excluded.mode='waiting') THEN mode ELSE excluded.mode END''',
+                        (f['channel'],f['chat'],'waiting_human' if f['kind']=='human' else 'waiting'))
+        with self.lock:return self.followup_receipt(self.db.execute('SELECT * FROM request_followups WHERE id=?',(fid,)).fetchone())
 
     def receive(self,event):
         # Identity comes from Telegram, never the transcript or model output.
@@ -255,7 +334,8 @@ class ConsultationStore(Store):
             if decision['action']=='silent':
                 with self.db:
                     self.db.execute("UPDATE team_jobs SET status='done' WHERE request_id=?",(rid,))
-                    if context['previous_deliveries']:self.db.execute("UPDATE requests SET status='answered' WHERE id=?",(rid,))
+                    if all(q['answered'] for q in self.questions(rid)):
+                        self.db.execute("UPDATE requests SET status='answered' WHERE id=?",(rid,))
                 return
             key='consultation:'+str(rid)+':'+str(revision)
             previous=self.db.execute('SELECT status FROM consultation_deliveries WHERE key=?',(key,)).fetchone()
@@ -263,15 +343,16 @@ class ConsultationStore(Store):
                 with self.db:self.db.execute("UPDATE team_jobs SET status='review' WHERE request_id=?",(rid,))
                 return
             # Reserve the delivery before the network operation. Unknown outcomes are never replayed.
-            with self.db:self.db.execute('INSERT INTO consultation_deliveries(key,request_id,revision,channel,chat,text,status,receipt,audience) VALUES(?,?,?,?,?,?,?,NULL,?)',(key,rid,revision,r['channel'],r['chat'],decision['message'],'sending','customer' if decision['action']=='answer' else 'team'))
+            answering=decision['action']=='answer'
+            with self.db:self.db.execute('INSERT INTO consultation_deliveries(key,request_id,revision,channel,chat,text,status,receipt,audience,covers) VALUES(?,?,?,?,?,?,?,NULL,?,?)',(key,rid,revision,r['channel'],r['chat'],decision['message'],'sending','customer' if answering else 'team',json.dumps(decision['answers'] if answering else [])))
             lease=secrets.token_hex(16)
             if decision['action']=='answer':
                 with self.db:self.db.execute('INSERT INTO sends VALUES(?,?,?,?)',(lease,r['channel'],r['chat'],self.clock()))
+        parent=context['team_history'][-1]['message_id'] if context['team_history'] else r['group_mid']
         try:
             if decision['action']=='answer':
                 receipt=self.send(r['channel'],r['chat'],decision['message'],key)
             else:
-                parent=context['team_history'][-1]['message_id'] if context['team_history'] else r['group_mid']
                 receipt=self.group_send(decision['message'],parent)
         except Exception:
             with self.lock,self.db:
@@ -287,8 +368,12 @@ class ConsultationStore(Store):
             # Do not swallow employee messages arriving while the network request was in flight.
             latest=self.db.execute('SELECT revision,status FROM requests WHERE id=?',(rid,)).fetchone()
             if decision['action']=='answer':
-                self.db.execute('UPDATE requests SET status=? WHERE id=?',('discussing' if latest['revision']!=revision else 'answered',rid))
-                self.db.execute("UPDATE conversations SET mode=CASE WHEN mode='human' THEN mode ELSE 'active' END WHERE channel=? AND chat=?",(r['channel'],r['chat']))
+                # Questions this message did not cover stay open. Leave a discussion taken over or closed meanwhile alone.
+                pending=[q for q in self.questions(rid) if not q['answered']]
+                if latest['status'] in OPEN:
+                    self.db.execute('UPDATE requests SET status=? WHERE id=?',('discussing' if pending or latest['revision']!=revision else 'answered',rid))
+                    if not any(q['kind']=='human' for q in pending):
+                        self.db.execute("UPDATE conversations SET mode=CASE WHEN mode='human' THEN mode ELSE ? END WHERE channel=? AND chat=?",('waiting' if pending else 'active',r['channel'],r['chat']))
             else:
                 self.db.execute('INSERT INTO team_messages VALUES(?,?,?,?,?,?,NULL)',(int(receipt),rid,'agent','Esteem',self.clock(),decision['message']))
                 self.db.execute('INSERT OR IGNORE INTO thread_links VALUES(?,?)',(int(receipt),rid))
@@ -298,6 +383,27 @@ class ConsultationStore(Store):
             match=re.fullmatch(r'Message sent successfully\. Message ID: (\d+)',sent_id)
             if match:sent_id=match[1]
             self.event({'channel':r['channel'],'chat':r['chat'],'mid':sent_id,'text':decision['message'],'outgoing':True})
+            if decision.get('team_message'):self._ask_team(rid,revision,decision['team_message'],parent)
+
+    def _ask_team(self,rid,revision,text,parent):
+        # What is still missing, asked after the confirmed information has reached the customer.
+        key='consultation:'+str(rid)+':'+str(revision)+':team'
+        with self.lock:
+            r=self.db.execute('SELECT * FROM requests WHERE id=?',(rid,)).fetchone()
+            mode=super().state({'channel':r['channel'],'chat':r['chat']})['mode']
+            # Anything newer is already queued for a fresh decision.
+            if r['revision']!=revision or r['status'] not in OPEN or mode=='human':return
+            with self.db:self.db.execute("INSERT INTO consultation_deliveries(key,request_id,revision,channel,chat,text,status,receipt,audience) VALUES(?,?,?,?,?,?,'sending',NULL,'team')",(key,rid,revision,r['channel'],r['chat'],text))
+        try:mid=int(self.group_send(text,parent))
+        except Exception:
+            with self.lock,self.db:self.db.execute("UPDATE consultation_deliveries SET status='uncertain' WHERE key=?",(key,))
+            LOG.exception('Team follow-up uncertain for %s; no retry',key)
+            self.report_failure(rid,'Клиенту ответил, но не удалось подтвердить отправку уточняющего вопроса в эту группу. Часть вопросов клиента ещё открыта.')
+            return
+        with self.lock,self.db:
+            self.db.execute("UPDATE consultation_deliveries SET status='sent',receipt=? WHERE key=?",(str(mid),key))
+            self.db.execute('INSERT OR IGNORE INTO team_messages VALUES(?,?,?,?,?,?,NULL)',(mid,rid,'agent','Esteem',self.clock(),text))
+            self.db.execute('INSERT OR IGNORE INTO thread_links VALUES(?,?)',(mid,rid))
 
     def worker(self):
         while True:

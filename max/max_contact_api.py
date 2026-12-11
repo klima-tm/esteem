@@ -13,7 +13,12 @@ def install(client,replies,ready):
         if not ready.is_set() or not client.me or client.me.contact.id!=replies.config['expected_sender_id']:
             raise RuntimeError('MAX not ready')
         phone,text,key=p['phone'],p['message'],p['request_id']
-        if not isinstance(text,str) or not text.strip() or len(text)>3000:raise ValueError('Invalid message')
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'photos'))
+        import product_photos
+        if not isinstance(text,str) or not text.strip() or len(text)>16000:raise ValueError('Invalid message')
+        caption,photos=product_photos.unpack_reply(text)
+        if not caption.strip() or len(caption)>3000:raise ValueError('Invalid caption')
         import re
         if not re.fullmatch(r'\+\d{8,15}',phone):raise ValueError('Invalid phone')
         encoded=json.dumps([phone,text])
@@ -33,13 +38,18 @@ def install(client,replies,ready):
         replies.allowed[user.id]=cid
         replies.contact_activation[user.id]=next(x.get('activated_at',c['activated_at']) for x in c['allowed_contacts'] if x['user_id']==user.id)
         with db:db.execute("INSERT INTO contact_requests VALUES (?,?,'sending',NULL)",(key,encoded))
-        try:sent=await asyncio.wait_for(client.send_message(chat_id=cid,text=text),45)
+        try:
+            options={}
+            if photos:
+                from pymax import Photo
+                options['attachments']=[Photo(path=photo['path']) for photo in photos]
+            sent=await asyncio.wait_for(client.send_message(chat_id=cid,text=caption,**options),120)
         except BaseException:
             with db:db.execute("UPDATE contact_requests SET status='uncertain' WHERE id=?",(key,))
             raise
         with db:
             db.execute("UPDATE contact_requests SET status='sent',message_id=? WHERE id=?",(sent.id,key))
-            db.execute('INSERT OR IGNORE INTO history(chat_id,message_id,role,text) VALUES(?,?,?,?)',(cid,sent.id,'assistant',text))
+            db.execute('INSERT OR IGNORE INTO history(chat_id,message_id,role,text) VALUES(?,?,?,?)',(cid,sent.id,'assistant',product_photos.history_text(text)))
         return {'success':True,'message_id':sent.id}
     async def handoff_answer(p):
         cid=int(p['chat_id'])

@@ -1,11 +1,13 @@
 """Read-only Dropbox tag search and prepared native photo replies. No recipient API."""
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -19,14 +21,17 @@ MODELS = set('lusso corsa corsamini corsapro martello diamante elegantemini eleg
 MATERIALS = set('leather alcantara wool velour carbon exotic'.split())
 COLORS = set('red black blue purple yellow white grey green orange brown pink'.split())
 EXCLUDED = {'ai', 'before', 'china', 'design', 'template'}
+MAT_PRODUCTS = {'mats', 'trunk'}
+MAT_FORBIDDEN = {'exotic', 'naturalleather', 'genuineleather', 'crocodile', 'python'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.dng'}
 GUIDANCE = '''Product photos are available from the existing Dropbox tags, not from web search.
-Only request photos when the customer asks to see products/examples/photos or accepts an offer to see them; use the conversation to resolve follow-ups. Do not send photos for unrelated questions, image-input tests, or a refusal.
+Only request photos when the customer asks to see products/examples/photos or accepts an offer to see them, or when the company guidance on new selections applies; use the conversation to resolve follow-ups. Do not send photos for unrelated questions, image-input tests, or a refusal.
 Use all explicit product constraints from the request/context; never silently drop a requested model, make, material or color. At least one product tag is required. If the product is unclear, ask a concise question instead of searching.
 Product tags: mats=коврики, bag=сумки, suitcase=чемоданы, suitbag=сумка для костюма, trunk=коврик в багажник, trunkbox=органайзер, luggage=комплект органайзеров, keycase=чехол на автоключ, keybox=кейс для ключей, watchcase, pillow, seatscape, wallet, notebook, statuette, shoehorn, beltplugs, nametag, pets, booster, seat=автокресло, shell=защита спинок, painting, helmet, iphonecase, backpack, other.
 Bag models: lusso, corsa, corsamini, corsapro, martello, diamante, elegantemini, elegante, monte, laptop, business, cosmetic, shoebag. Mats: 2d, 3d.
-Materials: leather (covers both natural AND eco-leather, do not claim which), alcantara, wool, velour, carbon, exotic. Colors: red, black, blue (all blue shades), purple, yellow, white, grey (not gray), green, orange, brown, pink; these describe MAIN material colors, not stitching/lining/small accents.
-Car makes/models use lowercase joined names: bmw, mercedes, audi, landrover, lamborghini, porsche, rollsroyce, bentley, x5, 7series, gls, gclass, landcruiser, etc. custom means no car branding, not any custom order. Optional content preference: studio, life, prof.
+Materials: leather (ambiguous natural/eco metadata; never claim composition from this tag), alcantara, wool, velour, carbon, exotic. Mats and trunk mats are not made from natural or exotic leather: never combine exotic with mats or trunk. Keycases and other products keep their usual materials, including exotic leather. Colors: red, black, blue (all blue shades), purple, yellow, white, grey (not gray), green, orange, brown, pink; these describe MAIN material colors, not stitching/lining/small accents.
+Car makes/models use lowercase joined names: bmw, mercedes, audi, landrover, lamborghini, porsche, rollsroyce, bentley, x5, 7series, gls, gclass, landcruiser, etc. Some real model tags contain an underscore instead of a space, e.g. range_rover. custom means no car branding, not any custom order. Optional content preference: studio, life, prof.
+Photo purposes: introduction = first broad mats consultation with a known vehicle; selection = relevant mats examples after coverage/material/color preferences are known; requested = other explicit photo requests. For introduction pass mats plus the known car make/model tags only: code prepares two mats, one trunk, one bag and one carbon keycase, preserving the vehicle on every search. For selection pass mats, the chosen 2d/3d, material and all selected car/color constraints: code prepares at most three distinct products. Never use introduction for a bag-only inquiry, already shown introduction, refusal, or unrelated conversation. Do not mix mutually exclusive products into one AND query.
 Tags are exact AND filters, without #. Do not invent a year tag or treat a car make/model tag as fitment confirmation. If the request depends on unrepresented details (exact shade, stitching, dimensions, year fitment, natural versus eco-leather), clarify or explicitly say they need confirmation; tagged examples are not verified exact matches for these details.
 Only real finished Esteem product photos are sent: AI renders, before pictures, China products and design projects are excluded. One tagged hero image per unique product is the intended selection. Never assume every photo in a folder shows the same product.
 Tags are company metadata, not independent visual verification. A black tag does not mean solid black or no other colors; present tagged examples without claiming an exact shade, all-black design, or unseen details.
@@ -40,12 +45,22 @@ class PhotoError(RuntimeError):
 def clean_tags(tags):
     if not isinstance(tags, list) or not 1 <= len(tags) <= 12:
         raise PhotoError('Supply 1–12 exact tags')
-    if any(not isinstance(t, str) or not re.fullmatch('[a-z0-9]{1,40}', t) for t in tags):
+    if any(not isinstance(t, str) or not re.fullmatch('[a-z0-9_]{1,40}', t) for t in tags):
         raise PhotoError('Invalid tag')
     tags = list(dict.fromkeys(tags))
     if not PRODUCTS.intersection(tags) or EXCLUDED.intersection(tags):
         raise PhotoError('A supported finished-product tag is required')
+    if MAT_PRODUCTS.intersection(tags) and MAT_FORBIDDEN.intersection(tags):
+        raise PhotoError('Mats are not made from natural or exotic leather')
     return tags
+
+
+def forbidden_material(path, tags):
+    """Excluded content for every product; natural/exotic leather only for mats and trunk mats."""
+    if EXCLUDED.intersection(tags): return True
+    return bool(MAT_PRODUCTS.intersection(tags) and (MAT_FORBIDDEN.intersection(tags) or re.search(
+        r'натуральн|крокодил|питон|genuine[ _-]*leather|natural[ _-]*leather|crocodile|python[ _-]*leather',
+        path, re.I)))
 
 
 def in_root(path):
@@ -97,7 +112,7 @@ class DropboxPhotos:
         return {row['path'].lower():{x['tag_text'] for x in row.get('tags',[]) if x.get('.tag')=='user_generated_tag'}
                 for row in data['paths_to_tags']}
 
-    def search(self, tags, count=3, exclude_ids=(), *, extensions=IMAGE_EXTENSIONS):
+    def search(self, tags, count=3, exclude_ids=(), *, extensions=IMAGE_EXTENSIONS, distinct_products=False, exclude_folders=()):
         tags = clean_tags(tags)
         if type(count) is not int or not 1 <= count <= 5: raise PhotoError('Select 1–5 photos')
         excluded = set(exclude_ids)
@@ -113,14 +128,15 @@ class DropboxPhotos:
                 m = match.get('metadata',{}); m = m.get('metadata',m)
                 if (m.get('.tag') == 'file' and in_root(m.get('path_display')) and m.get('id') not in seen
                         and Path(m.get('name','')).suffix.lower() in extensions
-                        and m.get('id') not in excluded and m.get('is_downloadable',True)):
+                        and m.get('id') not in excluded and m.get('is_downloadable',True)
+                        and str(Path(m['path_display']).parent) not in exclude_folders):
                     seen.add(m['id']); files.append(m)
             actual = self.tags_for(files)
             for m in files:
                 present = actual.get(m['path_display'].lower(),set())
-                if set(tags).issubset(present) and not EXCLUDED.intersection(present):
+                if set(tags).issubset(present) and not forbidden_material(m['path_display'], present):
                     found.append({**m,'tags':sorted(present)})
-            enough = len(found) >= count
+            enough = (len({str(Path(m['path_display']).parent) for m in found}) if distinct_products else len(found)) >= count
             if enough or not data.get('has_more'): break
             if pages >= 10:
                 raise PhotoError('Photo search limit reached before completing selection')
@@ -137,7 +153,7 @@ class DropboxPhotos:
         selected_ids={m['id'] for m in selected}
         for m in found:
             if len(selected)==count: break
-            if m['id'] not in selected_ids:
+            if not distinct_products and m['id'] not in selected_ids:
                 selected.append(m);selected_ids.add(m['id'])
         return selected
 
@@ -156,7 +172,7 @@ class DropboxPhotos:
         if fresh.get('.tag') != 'file' or not in_root(fresh.get('path_display')):
             raise PhotoError('Photo is outside the authorized library')
         tags = self.tags_for([fresh]).get(fresh['path_display'].lower(),set())
-        if not set(required_tags).issubset(tags) or EXCLUDED.intersection(tags):
+        if not set(required_tags).issubset(tags) or forbidden_material(fresh['path_display'], tags):
             raise PhotoError('Photo tags changed')
         key = hashlib.sha256((fresh['id']+fresh.get('rev','')+'photo-v1').encode()).hexdigest()
         self.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -187,22 +203,121 @@ class DropboxPhotos:
             tmp.write_bytes(data);tmp.chmod(0o600);tmp.replace(dest)
             return str(dest)
 
-    def prepare(self, tags, count=3, exclude_ids=()):
+    def prepare(self, tags, count=3, exclude_ids=(), *, distinct_products=False, folders=None):
         tags=clean_tags(tags)
         excluded=set(exclude_ids);ready=[];attempts=0;failed=False
+        folders=set() if folders is None else folders
         if type(count) is not int or not 1<=count<=5: raise PhotoError('Select 1–5 photos')
         while len(ready)<count and attempts<count*3:
-            matches=self.search(tags,count-len(ready),exclude_ids=excluded)
+            options={'distinct_products':True,'exclude_folders':folders} if distinct_products else {}
+            matches=self.search(tags,count-len(ready),exclude_ids=excluded,**options)
             if not matches: break
             for asset in matches:
                 excluded.add(asset['id']);attempts+=1
                 try:
                     path=self.download(asset,tags)
                     ready.append({'id':asset['id'],'path':path,'tags':asset['tags']})
+                    if distinct_products: folders.add(str(Path(asset['path_display']).parent))
                 except PhotoError:
                     failed=True
         if not ready and failed: raise PhotoError('Matching photos could not be downloaded')
         return ready
+
+
+def prepare_request(library, tags, purpose='requested', count=3, exclude_ids=()):
+    """Execute a typed selection; never broaden a customer's constraints to fill a batch."""
+    tags = clean_tags(tags)
+    if purpose not in ('introduction', 'selection', 'requested'):
+        raise PhotoError('Invalid photo purpose')
+    if type(count) is not int or not 1 <= count <= 5:
+        raise PhotoError('Select 1–5 photos')
+    if purpose == 'introduction':
+        vehicle = [t for t in tags if t not in PRODUCTS | MODELS | MATERIALS | COLORS | {'studio','life','prof','custom'}]
+        if 'mats' not in tags or not vehicle or set(tags) != {'mats', *vehicle}:
+            raise PhotoError('Introduction requires mats and only known vehicle tags')
+        return introduction(library, vehicle, exclude_ids)
+    elif purpose == 'selection':
+        if PRODUCTS.intersection(tags)!={'mats'} or len({'2d','3d'}.intersection(tags))!=1 or not MATERIALS.intersection(tags):
+            raise PhotoError('Selection requires mats, coverage and material')
+        queries = [(tags, min(count, 3), [])]
+    else:
+        queries = [(tags, count, [])]
+    ready, missing, unavailable = [], [], []
+    excluded = set(exclude_ids)
+    options = {'distinct_products':True} if purpose != 'requested' else {}
+    for query, limit, fallbacks in queries:
+        try:
+            photos = library.prepare(query, limit, exclude_ids=sorted(excluded), **options)
+        except PhotoError:
+            unavailable.append(query)
+            continue
+        ready.extend(photos)
+        excluded.update(p['id'] for p in photos)
+        if len(photos) < limit:
+            missing.append({'tags':query,'requested':limit,'prepared':len(photos)})
+    exhausted=False
+    if purpose=='selection' and not ready and not unavailable and excluded:
+        try:
+            exhausted=bool(library.search(tags,1))
+        except PhotoError:
+            unavailable.append(tags)
+    return {'photos':ready, 'purpose':purpose, 'missing':missing, 'unavailable':unavailable,
+            'exhausted':exhausted,
+            'needs_mockup':purpose == 'selection' and not ready and not unavailable and not exhausted}
+
+
+MAKES = set(('bmw mercedes audi landrover lamborghini porsche rollsroyce bentley ferrari mclaren zeekr toyota lexus '
+              'volkswagen tesla cadillac genesis maserati astonmartin jaguar volvo infiniti nissan hyundai kia lixiang '
+              'chevrolet ford jeep dodge mini skoda haval geely chery tank hongqi exeed voyah maybach').split())
+NOT_VEHICLE = PRODUCTS | MODELS | MATERIALS | COLORS | EXCLUDED | MAT_FORBIDDEN | {'studio', 'life', 'prof', 'custom', 'van'}
+
+
+def introduction(library, vehicle, exclude_ids=()):
+    """Intro gallery: 2 mats, 1 trunk, 1 bag, 1 carbon keycase. For each category search the exact model;
+    if there are not enough photos, models tagged together with it in Dropbox (x5 photos also carry x6, x7),
+    most frequent first; then the make alone. Photos of one category come from different product folders."""
+    make = next((t for t in vehicle if t in MAKES), vehicle[0])
+    models = [t for t in vehicle if t != make]
+    categories = [(['mats'], 2), (['trunk'], 1), (['bag'], 1), (['keycase', 'carbon'], 1)]
+    ready, missing, unavailable, substitutions = [], [], [], []
+    excluded = set(exclude_ids)
+
+    def nearest(got):
+        counts = {}
+        for photo in ready + got:
+            if not set(models) <= set(photo['tags']): continue
+            for tag in photo['tags']:
+                if tag not in NOT_VEHICLE and tag not in vehicle:
+                    counts[tag] = counts.get(tag, 0) + 1
+        return sorted(counts, key=lambda t: -counts[t])
+
+    for base, limit in categories:
+        exact = base + vehicle
+        got, failed, folders = [], False, set()  # distinct products within a category
+        steps = [exact]
+        if models:
+            steps += [None]  # placeholder: nearest models are known only after earlier results
+            steps += [base + [make]]
+        for step in steps:
+            if len(got) >= limit: break
+            queries = [base + [make, t] for t in nearest(got)] if step is None else [step]
+            for query in queries:
+                if len(got) >= limit: break
+                try:
+                    photos = library.prepare(query, limit - len(got), exclude_ids=sorted(excluded),
+                                             distinct_products=True, folders=folders)
+                except PhotoError:
+                    failed = True
+                    continue
+                if photos and query != exact:
+                    substitutions.append({'requested': exact, 'used': query, 'photos': len(photos)})
+                got += photos
+                excluded.update(p['id'] for p in photos)
+        ready += got
+        if failed and not got: unavailable.append(exact)
+        elif len(got) < limit: missing.append({'tags': exact, 'requested': limit, 'prepared': len(got)})
+    return {'photos': ready, 'purpose': 'introduction', 'missing': missing, 'unavailable': unavailable,
+            'substitutions': substitutions, 'exhausted': False, 'needs_mockup': False}
 
 
 def pack_reply(text, photos, search_tags=None, visual_notes=None):
@@ -246,6 +361,25 @@ def selection_context(replies):
         excluded.update(p['id'] for p in data['photos'] if isinstance(p.get('id'),str))
         if data.get('search_tags'): last_tags=clean_tags(data['search_tags'])
     return {'exclude_ids':sorted(excluded),'last_search_tags':last_tags}
+
+
+def lead_opening_context(channel, chat, database=None):
+    """Read only this runtime-verified recipient's confirmed form lead, without paths or credentials."""
+    phone=str(chat).split('@')[0].lstrip('+')
+    if not phone.isdigit() or str(chat).endswith('@lid'): return None
+    path=Path(database or Path(__file__).resolve().parents[1]/'test-form/submissions.sqlite3')
+    if not path.is_file(): return None
+    try:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+            for payload,opening in db.execute(
+                "SELECT payload,opening FROM jobs WHERE channel=? AND status='sent' ORDER BY created DESC",(channel,)):
+                lead=json.loads(payload)
+                if lead.get('phone','').lstrip('+')==phone:
+                    return {'customer_lead':{'name':lead.get('name'),'inquiry':lead.get('inquiry')},
+                            'confirmed_opening':history_text(opening)}
+    except sqlite3.Error:
+        return None
+    return None
 
 
 def inspect_prepared_photos(photos):

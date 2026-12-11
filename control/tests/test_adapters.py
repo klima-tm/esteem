@@ -34,4 +34,32 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(api.call_args.args[1],{'chatId':'12025550123@s.whatsapp.net','message':'Exact text'})
         self.assertIn('12025550123',(self.base/'hermes/.env').read_text())
 
+class FirstContactMediaTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'photos'))
+        import product_photos
+        self.lib=product_photos
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.base=Path(self.tmp.name)
+        (self.base/'hermes').mkdir()
+        (self.base/'hermes/.env').write_text('WHATSAPP_ALLOWED_USERS=12025550123\n')
+        self.photos=[{'path':f'/cache/{i}.jpg'} for i in range(5)]
+        self.target={'channel':'whatsapp','phone':'+12025550123','message':'prepared-album'}
+    def test_whatsapp_sends_five_native_images_with_caption_only_on_first(self):
+        replies=[{'status':'connected'}]+[{'success':True,'messageId':str(i)} for i in range(5)]
+        with patch.object(server,'BASE',self.base),patch.object(self.lib,'unpack_reply',return_value=('Примеры',self.photos)), \
+             patch.object(server,'call',side_effect=replies) as api:
+            self.assertEqual(server.send(self.target,'key'),'4')
+        calls=api.call_args_list[1:]
+        self.assertEqual(len(calls),5)
+        self.assertTrue(all(c.args[0].endswith('/send-media') for c in calls))
+        self.assertEqual([c.args[1]['caption'] for c in calls],['Примеры','','','',''])
+        self.assertTrue(all(c.args[1]['chatId']=='12025550123@s.whatsapp.net' for c in calls))
+    def test_partial_whatsapp_album_is_never_reclassified_as_offline(self):
+        with patch.object(server,'BASE',self.base),patch.object(self.lib,'unpack_reply',return_value=('Примеры',self.photos)), \
+             patch.object(server,'call',side_effect=[{'status':'connected'},{'success':True,'messageId':'one'},TimeoutError()]) as api:
+            with self.assertRaises(TimeoutError):server.send(self.target,'key')
+        self.assertEqual(api.call_count,3)
+
 if __name__=='__main__':unittest.main()

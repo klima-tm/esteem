@@ -2,9 +2,8 @@
 
 Maintain these source files:
 
-- `COMPANY.md` — company, product descriptions, order process, delivery, warranty and contacts.
-- `COMPANY_SUPPLIED.md` — unpublished product details supplied by Esteem for customer consultations.
-- `PRICING.md` — starting prices, currency, sources, verification date and pricing limitations.
+- `COMPANY.md` — company, order process, delivery, warranty, contacts, partners and general pricing rules.
+- `products/<product>/` — one folder per product line (`mats`, `trunk`, `bags`, `keycases`, `other`). Each holds the product file (description, materials; for mats also company-supplied details) and a separate `PRICING.md` with that product's prices. `products/mats/SALES_FLOW.md` is the mats consultation flow from the client upgrade dated 2026-12-09.
 - `COMMUNICATION.md` — identity, conversation style, consultation, authority and human handoff.
 - `DROPBOX_GUIDE.md` — full company photo-tag and folder guide, including expanded sections and text descriptions of its two screenshots. Published source last checked on 2026-11-26; refresh it explicitly when the published guide changes. `dropbox-guide-assets/` preserves the original screenshots.
 

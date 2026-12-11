@@ -1,19 +1,23 @@
 """Explicit first-contact endpoint with provider-level definitive failure results."""
-import json,re,sqlite3,time
+import json,re,sqlite3,time,sys
 from pathlib import Path
 from pydantic import BaseModel,Field
 from telethon import functions
 from telethon.tl.types import InputPhoneContact
 from fastapi import HTTPException
 ROOT=Path('/root/projects/esteem')
+sys.path.insert(0,str(ROOT/'photos'))
+import product_photos
 class Contact(BaseModel):
     phone:str=Field(pattern=r'^\+\d{8,15}$')
-    message:str=Field(min_length=1,max_length=3000)
+    message:str=Field(min_length=1,max_length=16000)
     request_id:str=Field(pattern=r'^[a-zA-Z0-9:_-]{1,100}$')
 
 def install(app,telegram):
     @app.post('/funnel/contact')
     async def contact(p:Contact):
+        caption,photos=product_photos.unpack_reply(p.message)
+        if not caption.strip() or len(caption)>3000:raise HTTPException(422,'Invalid first-contact caption')
         db=sqlite3.connect(ROOT/'telegram-chip/funnel-requests.sqlite3')
         db.execute('CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY,payload TEXT,status TEXT,result TEXT)')
         payload=json.dumps([p.phone,p.message])
@@ -39,8 +43,14 @@ def install(app,telegram):
             await telegram._wait_for_rate_limit()
             db.execute("INSERT INTO requests VALUES (?,?,'sending',NULL)",(p.request_id,payload));db.commit()
             try:
-                sent=await telegram.client.send_message(user,p.message)
-                result={'status':'sent','message_id':sent.id,'recipient_id':user.id}
+                if photos:
+                    receipt=await telegram.send_photo_album(user.id,[photo['path'] for photo in photos],
+                        caption=caption,allow_first_contact=True)
+                    result={'status':'sent','message_id':receipt['message_ids'][-1],
+                            'message_ids':receipt['message_ids'],'recipient_id':user.id,'sent_at':time.time()}
+                else:
+                    sent=await telegram.client.send_message(user,caption)
+                    result={'status':'sent','message_id':sent.id,'recipient_id':user.id,'sent_at':time.time()}
             except Exception as e:
                 definitive={'UserPrivacyRestrictedError','ChatWriteForbiddenError','UserIsBlockedError','YouBlockedUserError','PeerIdInvalidError','UserDeactivatedError','InputUserDeactivatedError','UserNotMutualContactError','PrivacyPremiumRequiredError'}
                 result={'status':'unavailable' if type(e).__name__ in definitive else 'uncertain','reason':type(e).__name__}

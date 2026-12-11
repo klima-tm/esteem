@@ -8,6 +8,9 @@ _owner_config=BASE/'telegram-chip/agent/config.json'
 OWNER=int(json.loads(_owner_config.read_text()).get('owner_id',0)) if _owner_config.exists() else 0
 HELP='Формат: /contact telegram|whatsapp|max +номер Точный текст сообщения\nНапример: /contact whatsapp +12025550123 Здравствуйте! Это тест.'
 
+class NotConnected(RuntimeError):
+    """The channel is down; raised only before a send is attempted."""
+
 def parse(text):
     if not text.strip().lower().startswith('/contact'):
         return None
@@ -98,8 +101,21 @@ def send(target,key):
                 if call('http://127.0.0.1:3011/health',timeout=2).get('status')=='connected':break
             except Exception:pass
             time.sleep(1)
-        else:raise RuntimeError('WhatsApp not connected')
-        r=call('http://127.0.0.1:3011/send',{'chatId':phone[1:]+'@s.whatsapp.net','message':text})
+        else:raise NotConnected('WhatsApp not connected')
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'photos'))
+        import product_photos
+        caption,photos=product_photos.unpack_reply(text)
+        if photos:
+            # Once any send starts, failures propagate as uncertain; the form must not fall back.
+            receipts=[]
+            for i,photo in enumerate(photos):
+                r=call('http://127.0.0.1:3011/send-media',{'chatId':phone[1:]+'@s.whatsapp.net',
+                    'filePath':photo['path'],'mediaType':'image','caption':caption if i==0 else ''})
+                if not r.get('success') or not r.get('messageId'):raise RuntimeError('WhatsApp photo send not confirmed')
+                receipts.append(r['messageId'])
+            return receipts[-1]
+        r=call('http://127.0.0.1:3011/send',{'chatId':phone[1:]+'@s.whatsapp.net','message':caption})
         if not r.get('success') or not r.get('messageId'):raise RuntimeError('WhatsApp did not confirm send')
         return r['messageId']
     raise ValueError('Unsupported channel')

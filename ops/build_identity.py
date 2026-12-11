@@ -7,7 +7,13 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ('COMMUNICATION.md', 'COMPANY.md', 'COMPANY_SUPPLIED.md', 'PRICING.md', 'DROPBOX_GUIDE.md')
+SOURCES = ('COMMUNICATION.md', 'COMPANY.md',
+           'products/mats/MATS.md', 'products/mats/PRICING.md', 'products/mats/SALES_FLOW.md',
+           'products/trunk/TRUNK.md', 'products/trunk/PRICING.md',
+           'products/bags/BAGS.md', 'products/bags/PRICING.md',
+           'products/keycases/KEYCASES.md', 'products/keycases/PRICING.md',
+           'products/other/OTHER.md', 'products/other/PRICING.md',
+           'DROPBOX_GUIDE.md')
 
 def build():
     sections = []
