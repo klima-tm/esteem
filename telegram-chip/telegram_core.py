@@ -1563,7 +1563,7 @@ class TelegramCore:
             raise RuntimeError('Telegram video send outcome uncertain')
         return {'message_id': message_id}
 
-    async def send_photo_album(self, chat_id, file_paths, caption='', reply_to=None):
+    async def send_photo_album(self, chat_id, file_paths, caption='', reply_to=None, *, allow_first_contact=False):
         """One album submission; ambiguous failures must never trigger a blind resend."""
         chat_id,error=validate_ids('chat_id',chat_id)
         if error: raise ValueError(error)
@@ -1585,7 +1585,10 @@ class TelegramCore:
             await self._check_message_rate_limit(chat_id)
             await self._wait_for_rate_limit()
             entity=await self.client.get_entity(chat_id)
-            await self._ensure_may_write(entity)
+            if allow_first_contact:
+                await self._ensure_may_write(entity, allow_first_contact=True)
+            else:
+                await self._ensure_may_write(entity)
             # Up to five files fit one album. Telethon uploads all media before sending it.
             try:
                 result=await self.client.send_file(entity,prepared,
