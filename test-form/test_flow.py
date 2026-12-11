@@ -1,7 +1,9 @@
 import json,tempfile,unittest,uuid
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError,URLError
 from app import Flow,SOURCE,validate
-from errors import Unavailable
+from errors import Offline,Unavailable,Uncertain
 class CRM:
  def __init__(self):self.records={};self.calls=[];self.fail_update=False
  def call(self,m,p):
@@ -33,6 +35,33 @@ class Tests(unittest.TestCase):
    return 'max-receipt'
   self.flow.attempt=attempt;self.flow.submit(self.key,self.data);self.flow.process(self.key)
   self.assertEqual(self.calls,['telegram','whatsapp','max']);self.assertEqual(self.flow.get(self.key)['status'],'sent')
+ def test_offline_whatsapp_falls_back_to_max(self):
+  def attempt(channel,*a):
+   self.calls.append(channel)
+   if channel=='telegram':raise Unavailable('not found')
+   if channel=='whatsapp':raise Offline('WhatsApp is not connected')
+   return 'max-receipt'
+  self.flow.attempt=attempt;self.flow.submit(self.key,self.data);self.flow.process(self.key);self.flow.process(self.key)
+  result=self.flow.get(self.key)
+  self.assertEqual(self.calls,['telegram','whatsapp','max']);self.assertEqual(result['status'],'sent')
+  self.assertEqual({a['channel']:a['status'] for a in result['attempts']},
+                   {'telegram':'unavailable','whatsapp':'offline','max':'sent'})
+ def test_offline_channel_is_never_reported_as_unreachable_contact(self):
+  def attempt(channel,*a):
+   self.calls.append(channel)
+   raise Offline('WhatsApp is not connected') if channel=='whatsapp' else Unavailable('not found')
+  self.flow.attempt=attempt;self.flow.submit(self.key,self.data);self.flow.process(self.key);self.flow.process(self.key)
+  result=self.flow.get(self.key)
+  self.assertEqual(self.calls,['telegram','whatsapp','max']);self.assertEqual(result['status'],'review')
+  self.assertIn('channel offline: whatsapp',result['error'])
+ def test_offline_attempt_is_skipped_after_restart(self):
+  self.flow.submit(self.key,self.data);self.flow.update(self.key,status='recorded',opening='Prepared')
+  with self.flow.db() as db:
+   db.execute("INSERT INTO attempts VALUES (?,'telegram','unavailable','')",(self.key,))
+   db.execute("INSERT INTO attempts VALUES (?,'whatsapp','offline','')",(self.key,))
+  if self.flow.crm:self.flow.update(self.key,status='queued')
+  other=Flow(self.path,self.flow.crm,lambda p:'hi',self.attempt);other.process(self.key)
+  self.assertEqual([c[0] for c in self.calls],['max']);self.assertEqual(other.get(self.key)['status'],'sent')
  def test_uncertain_send_stops_without_fallback(self):
   def attempt(channel,*a):self.calls.append(channel);raise TimeoutError()
   self.flow.attempt=attempt;self.flow.submit(self.key,self.data);self.flow.process(self.key)
@@ -110,5 +139,30 @@ class WithoutCRMTests(Tests):
   self.flow.attempt=unavailable;self.flow.submit(self.key,self.data);self.flow.process(self.key)
   self.assertEqual(self.flow.get(self.key)['status'],'unavailable')
   self.assertEqual(self.calls,['telegram','whatsapp','max']);self.assertFalse(self.crm.calls)
+
+class WhatsAppOfflineTests(unittest.TestCase):
+ def run_attempt(self,lookup,send=None):
+  import channels
+  # Both network functions are fakes; a failed lookup must never reach send.
+  with patch.object(channels.server,'call',side_effect=lookup) as call,\
+       patch.object(channels.server,'send',side_effect=send) as sender:
+   try:return channels.attempt('whatsapp','+12025550123','hi','key')
+   finally:self.sends=sender.call_count
+ def test_definite_disconnection_is_offline_and_sends_nothing(self):
+  for error in (URLError(ConnectionRefusedError()),HTTPError('http://x',503,'Not connected',None,None),ConnectionResetError()):
+   with self.subTest(error=error),self.assertRaises(Offline):self.run_attempt(error)
+   self.assertEqual(self.sends,0)
+ def test_ambiguous_lookup_still_stops_for_review(self):
+  for error in (TimeoutError(),URLError(TimeoutError()),HTTPError('http://x',502,'Lookup uncertain',None,None)):
+   with self.subTest(error=error),self.assertRaises(Exception) as raised:self.run_attempt(error)
+   self.assertNotIsInstance(raised.exception,Unavailable);self.assertEqual(self.sends,0)
+  with self.assertRaises(Uncertain):self.run_attempt([{}])
+ def test_failed_reconnect_before_send_is_offline(self):
+  import channels
+  with self.assertRaises(Offline):self.run_attempt([{'exists':True}],channels.server.NotConnected('WhatsApp not connected'))
+ def test_failure_during_send_is_never_offline(self):
+  for error in (ConnectionResetError(),URLError(ConnectionRefusedError()),HTTPError('http://x',500,'error',None,None),TimeoutError()):
+   with self.subTest(error=error),self.assertRaises(Exception) as raised:self.run_attempt([{'exists':True}],error)
+   self.assertNotIsInstance(raised.exception,Unavailable)
 
 if __name__=='__main__':unittest.main()

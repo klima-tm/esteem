@@ -176,7 +176,7 @@ def main():
         m=re.fullmatch(r'Message sent successfully\. Message ID: (\d+)',raw)
         if not m:raise RuntimeError('No Telegram message receipt')
         return int(m[1])
-    def notify(rid,channel,chat,question,summary,photos,department_label):
+    def notify(rid,channel,chat,question,summary,photos,department_label,followup=None):
         label=chat
         if channel in ('telegram','max'):
             cfg=BASE/('telegram-chip/agent/config.json' if channel=='telegram' else 'max/auto_reply.json')
@@ -187,8 +187,14 @@ def main():
                     break
         context=store.context(rid)
         context['client_identity']={'display':label,'channel':channel}
+        if followup:
+            context['new_request']={'kind':followup['kind'],'question':question,'department':department_label,
+                                    'restate_original':followup['restate_original']}
+            context['available_photos']=photos
+            try:context['initial_context']=json.loads(summary)
+            except (ValueError,TypeError):pass
         draft=reasoner.compose(context)
-        mid=send_group(draft['message'])
+        mid=send_group(draft['message'],followup['reply_to'] if followup else None)
         attached=[]
         for index in draft['photo_indices']:
             try:
