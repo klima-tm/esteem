@@ -8,7 +8,7 @@ from test_bridge import message
 from bridge import Chip,VoiceUnavailable,VOICE_FAILURE,VOICE_MAX_BYTES
 import voice_transcription as vt
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from media_info import incoming_voice_info
+from media_info import incoming_image_info, incoming_voice_info
 
 def voice(mid,caption='',stamp=1000,out=False,size=100):
     return {**message(mid,caption,out,stamp),'voice':{'kind':'voice','mime_type':'audio/ogg','size':size,'duration':8}}
@@ -169,9 +169,10 @@ class TranscriptionTests(unittest.TestCase):
 class VoicePollTests(unittest.TestCase):
     def test_poll_includes_voice_but_not_music_or_link_preview(self):
         source=Path(__file__).resolve().parents[1]/'telegram_core.py'
-        method=next(n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n,ast.AsyncFunctionDef) and n.name=='poll_new_dms')
+        method=next(n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n,ast.AsyncFunctionDef) and n.name=='_read_new_dms')
         env={'datetime':datetime,'json':json,'User':SimpleNamespace,'get_sender_name':lambda m:'Customer',
-             'format_entity':lambda e:{'id':11},'json_serializer':str}
+             'format_entity':lambda e:{'id':11},'timezone':timezone,
+             'incoming_image_info':incoming_image_info,'incoming_voice_info':incoming_voice_info}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method],type_ignores=[])),str(source),'exec'),env)
         def obj(name,**kw):return type(name,(),kw)()
         doc=SimpleNamespace(mime_type='audio/ogg',size=100,attributes=[obj('DocumentAttributeAudio',voice=True,duration=8)])
@@ -180,12 +181,10 @@ class VoicePollTests(unittest.TestCase):
         preview=obj('MessageMediaWebPage',webpage=SimpleNamespace(document=doc,photo=None))
         date=datetime(2026,11,13,tzinfo=timezone.utc)
         msgs=[SimpleNamespace(id=i+1,date=date,message='',media=m,out=False) for i,m in enumerate([audio,music,preview])]
-        async def dialogs(**k):return [SimpleNamespace(entity=SimpleNamespace(),date=date)]
         async def messages(*a,**k):return msgs
-        async def wait():pass
-        fake=SimpleNamespace(client=SimpleNamespace(get_dialogs=dialogs,get_messages=messages),_wait_for_rate_limit=wait)
-        result=json.loads(asyncio.run(env['poll_new_dms'](fake,date.timestamp()-1)))
-        self.assertEqual([m['msg_id'] for m in result[0]['messages']],[1])
-        self.assertEqual(result[0]['messages'][0]['voice']['kind'],'voice')
+        fake=SimpleNamespace(client=SimpleNamespace(get_messages=messages))
+        result=asyncio.run(env['_read_new_dms'](fake,SimpleNamespace(),date.timestamp()-1,10))
+        self.assertEqual([m['msg_id'] for m in result['messages']],[1])
+        self.assertEqual(result['messages'][0]['voice']['kind'],'voice')
 
 if __name__=='__main__':unittest.main()

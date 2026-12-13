@@ -14,7 +14,7 @@ import re
 import asyncio
 import time
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import List, Dict, Optional, Union, Any
 from pathlib import Path
@@ -65,6 +65,8 @@ from media_info import (  # noqa: E402  (local module, after env load)
 
 # ---- Media download / transcription settings (additive, 2026-10-16) ----
 SKILL_DIR = Path(__file__).resolve().parent
+# Safety-net rescan of every private chat; new messages normally arrive as Telegram updates.
+FULL_DM_SCAN_SECONDS = 30
 MEDIA_CACHE_DIR = Path(os.getenv("CHIP_MEDIA_CACHE_DIR", str(SKILL_DIR / "media-cache")))
 MEDIA_MAX_BYTES = int(os.getenv("CHIP_MEDIA_MAX_BYTES", str(50 * 1024 * 1024)))
 MEDIA_DOWNLOAD_TIMEOUT_S = 300.0
@@ -481,6 +483,10 @@ class TelegramCore:
         self._dm_changes = deque(maxlen=2000)
         self._typing_tasks = {}
         self._typing_deadlines = {}
+        # Incoming-DM polling: chats with fresh updates, and the last known result.
+        self._dirty_dms = set()
+        self._dm_cache = None
+        self._dm_poll_lock = asyncio.Lock()
         
         # Rate limiting tracking
         self._last_request_time: Optional[float] = None
@@ -547,6 +553,14 @@ class TelegramCore:
         elif isinstance(update, types.UpdateDeleteMessages):
             # Private Telegram updates provide account-local message IDs, without a chat or author.
             change = {"kind": "delete", "ids": update.messages}
+        elif isinstance(update, types.UpdateNewMessage):
+            peer = getattr(update.message, "peer_id", None)
+            if isinstance(peer, types.PeerUser):
+                self._dirty_dms.add(peer.user_id)
+            return
+        elif isinstance(update, types.UpdateShortMessage):
+            self._dirty_dms.add(update.user_id)
+            return
         else:
             return
         self._dm_change_seq += 1
@@ -664,81 +678,114 @@ class TelegramCore:
     async def poll_new_dms(self, since_ts: float, limit_per_chat: int = 10) -> str:
         """Return private messages newer than since_ts (Unix timestamp).
 
-        Walks all private dialogs via the existing chip session (no new Telethon
-        instance). Rate limiting is applied per get_dialogs + per chat read.
-        Only dialogs with messages after since_ts are returned.
+        Telegram pushes new messages to this session, so a poll normally re-reads only the
+        chats that changed. Listing every dialog on each poll triggers flood waits of up to
+        20 seconds, which delayed read receipts and replies; that full scan now runs at most
+        every FULL_DM_SCAN_SECONDS as a safety net for missed updates.
         """
-        from datetime import timezone
-        since_dt = datetime.fromtimestamp(since_ts, tz=timezone.utc)
-        cutoff_dt = datetime(2026, 4, 23, tzinfo=timezone.utc)
+        async with self._dm_poll_lock:
+            cache = self._dm_cache
+            if (cache is None or since_ts < cache["since"] or limit_per_chat > cache["limit"]
+                    or time.monotonic() - cache["at"] >= FULL_DM_SCAN_SECONDS):
+                known = {}
+                if cache and since_ts >= cache["since"] and limit_per_chat <= cache["limit"]:
+                    since, limit = cache["since"], cache["limit"]
+                    known = {cid: top for cid, top in cache["tops"].items() if cid not in self._dirty_dms}
+                else:
+                    since, limit = since_ts, limit_per_chat
+                self._dirty_dms.clear()  # Updates that arrive during the scan stay marked.
+                chats, tops = await self._scan_new_dms(since, limit, known)
+                for chat_id in known:  # Unchanged chats were not read again.
+                    if chat_id not in chats and tops.get(chat_id) == known[chat_id] and chat_id in cache["chats"]:
+                        chats[chat_id] = cache["chats"][chat_id]
+                cache = self._dm_cache = {"since": since, "limit": limit, "at": time.monotonic(),
+                                          "chats": chats, "tops": tops}
+            else:
+                for chat_id in list(self._dirty_dms):
+                    self._dirty_dms.discard(chat_id)
+                    try:
+                        await self._wait_for_rate_limit()
+                        entity = await self.client.get_entity(types.PeerUser(chat_id))
+                        chat = await self._read_new_dms(entity, cache["since"], cache["limit"])
+                    except Exception as exc:
+                        logger.error("Could not read updated chat %s (%s)", chat_id, type(exc).__name__)
+                        self._dirty_dms.add(chat_id)
+                        continue
+                    if chat:
+                        cache["chats"][chat_id] = chat
+                    else:
+                        cache["chats"].pop(chat_id, None)
+            results = []
+            for chat in cache["chats"].values():
+                messages = [m for m in chat["messages"]
+                            if datetime.fromisoformat(m["date"]).timestamp() > since_ts][:limit_per_chat]
+                if messages:
+                    results.append({**chat, "messages": messages})
+        return json.dumps(results, ensure_ascii=False, default=json_serializer)
 
-        results = []
+    async def _scan_new_dms(self, since_ts, limit_per_chat, known):
+        """Walk all private dialogs, reading only those whose last message differs from `known`.
+
+        Returns the chats that were read and the last message ID of every recent chat.
+        """
+        since_dt = datetime.fromtimestamp(since_ts, tz=timezone.utc)
+        await self._wait_for_rate_limit()
         try:
-            await self._wait_for_rate_limit()
             dialogs = await self.client.get_dialogs(limit=200)
         except TelethonFloodWaitError as e:
             wait_time = min(float(getattr(e, "seconds", 0)), 3600.0)
-            if wait_time > 0:
-                await asyncio.sleep(wait_time + random.uniform(0, 1))
-                dialogs = await self.client.get_dialogs(limit=200)
-            else:
+            if wait_time <= 0:
                 raise
+            await asyncio.sleep(wait_time + random.uniform(0, 1))
+            dialogs = await self.client.get_dialogs(limit=200)
 
+        chats, tops = {}, {}
         for dialog in dialogs:
             entity = dialog.entity
             if not isinstance(entity, User):
                 continue  # private DMs only
-
             # Skip if last message is older than our cutoff
             if dialog.date and dialog.date < since_dt:
                 continue
-
+            tops[entity.id] = getattr(dialog.message, "id", None)
+            if entity.id in known and known[entity.id] == tops[entity.id]:
+                continue
             try:
                 await self._wait_for_rate_limit()
-                messages = await self.client.get_messages(entity, limit=limit_per_chat)
-            except TelethonFloodWaitError as e:
-                wait_time = min(float(getattr(e, "seconds", 0)), 3600.0)
-                if wait_time > 0:
-                    await asyncio.sleep(wait_time + random.uniform(0, 1))
-                    messages = await self.client.get_messages(entity, limit=limit_per_chat)
-                else:
-                    continue
+                chat = await self._read_new_dms(entity, since_ts, limit_per_chat)
             except Exception:
+                self._dirty_dms.add(entity.id)  # Retried on the next poll.
                 continue
+            if chat:
+                chats[entity.id] = chat
+        return chats, tops
 
-            new_msgs = []
-            for msg in messages:
-                if not msg.date or msg.date < cutoff_dt:
-                    continue
-                if msg.date <= since_dt:
-                    continue
-                from media_info import incoming_image_info, incoming_voice_info
-                image_info = incoming_image_info(getattr(msg, 'media', None))
-                voice_info = incoming_voice_info(getattr(msg, 'media', None))
-                if not msg.message and image_info is None and voice_info is None:
-                    continue
-                sender_name = get_sender_name(msg)
-                new_msgs.append({
-                    "msg_id": msg.id,
-                    "sender_name": sender_name,
-                    "date": msg.date.isoformat(),
-                    "text": msg.message or "",
-                    "out": msg.out,
-                    "image": image_info,
-                    "voice": voice_info,
-                    "reply_to": getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
-                })
-
-            if new_msgs:
-                chat_info = format_entity(entity)
-                results.append({
-                    "chat_id": chat_info.get("id"),
-                    "name": chat_info.get("name"),
-                    "username": chat_info.get("username"),
-                    "messages": new_msgs,
-                })
-
-        return json.dumps(results, ensure_ascii=False, default=json_serializer)
+    async def _read_new_dms(self, entity, since_ts, limit_per_chat):
+        since_dt = datetime.fromtimestamp(since_ts, tz=timezone.utc)
+        cutoff_dt = datetime(2026, 4, 23, tzinfo=timezone.utc)
+        new_msgs = []
+        for msg in await self.client.get_messages(entity, limit=limit_per_chat):
+            if not msg.date or msg.date < cutoff_dt or msg.date <= since_dt:
+                continue
+            image_info = incoming_image_info(getattr(msg, 'media', None))
+            voice_info = incoming_voice_info(getattr(msg, 'media', None))
+            if not msg.message and image_info is None and voice_info is None:
+                continue
+            new_msgs.append({
+                "msg_id": msg.id,
+                "sender_name": get_sender_name(msg),
+                "date": msg.date.isoformat(),
+                "text": msg.message or "",
+                "out": msg.out,
+                "image": image_info,
+                "voice": voice_info,
+                "reply_to": getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
+            })
+        if not new_msgs:
+            return None
+        chat_info = format_entity(entity)
+        return {"chat_id": chat_info.get("id"), "name": chat_info.get("name"),
+                "username": chat_info.get("username"), "messages": new_msgs}
 
     # ==================== Chat Operations ====================
 
@@ -1342,11 +1389,18 @@ class TelegramCore:
         if (message is None or message.id!=max_id or message.out is not False
                 or message.chat_id!=utils.get_peer_id(entity)):
             raise ValueError('Target must be an incoming message in the specified chat')
+        if capture_message:
+            await self._show_online()
         acknowledged=await self.client.send_read_acknowledge(entity,max_id=max_id)
         if not acknowledged:raise RuntimeError('Read acknowledgement was not confirmed')
         receipt={'read_through_message_id':max_id,'acknowledged':True}
         if capture_message:
             receipt['message'] = dm_snapshot(message)
+            # The read RPC can succeed without moving the read position; check what Telegram stored.
+            if await self._read_position(entity) < max_id:
+                await self.client.send_read_acknowledge(entity,max_id=max_id)
+                if await self._read_position(entity) < max_id:
+                    raise RuntimeError('Telegram did not register the read receipt')
         if play_voice_after_read:
             receipt['read_at']=time.time()
             if incoming_voice_info(getattr(message,'media',None)) is not None:
@@ -1359,6 +1413,40 @@ class TelegramCore:
                 except Exception as exc:
                     logger.warning('Early voice playback acknowledgement failed for chat %s (%s)',chat_id,type(exc).__name__)
         return receipt
+
+    async def _read_position(self, entity):
+        result=await self.client(functions.messages.GetPeerDialogsRequest(
+            peers=[await self.client.get_input_entity(entity)]))
+        return result.dialogs[0].read_inbox_max_id if result.dialogs else 0
+
+    async def _show_online(self):
+        """Appear online when reading, not only when typing. Cosmetic: never blocks a reply."""
+        try:
+            await self.client(functions.account.UpdateStatusRequest(offline=False))
+        except Exception as exc:
+            logger.error('Online status unavailable (%s)',type(exc).__name__)
+
+    async def clear_private_history(self, chat_id, max_id):
+        """Delete one private chat for both people, up to and including max_id. Irreversible."""
+        if type(chat_id) is not int or type(max_id) is not int or chat_id<=0 or max_id<=0:
+            raise ValueError('A private chat and a positive message ID are required')
+        config=json.loads((SKILL_DIR/'agent/config.json').read_text())
+        if chat_id not in config.get('reset_clears_history_chat_ids',[]):
+            raise PermissionError('History clearing is not enabled for this chat')
+        peer=await self.client.get_input_entity(types.PeerUser(chat_id))
+        while True:
+            await self._wait_for_rate_limit()
+            result=await self.client(functions.messages.DeleteHistoryRequest(
+                peer=peer,max_id=max_id,just_clear=False,revoke=True))
+            if not result.offset:break
+        await self._wait_for_rate_limit()
+        left=[m.id for m in await self.client.get_messages(peer,limit=1,max_id=max_id+1)]
+        if left:raise RuntimeError('Some messages were not deleted')
+        # Deleted messages must not come back through the poll cache.
+        if self._dm_cache:
+            chat=self._dm_cache['chats'].get(chat_id)
+            if chat:chat['messages']=[m for m in chat['messages'] if m['msg_id']>max_id]
+        return {'cleared':True,'through_message_id':max_id}
 
     async def mark_voice_played(self, chat_id, message_id):
         """Mark only this verified incoming voice note's contents as consumed."""
@@ -1832,6 +1920,8 @@ class TelegramCore:
 
             if hasattr(status, "was_online"):
                 status_info["was_online"] = status.was_online.isoformat()
+            if hasattr(status, "expires"):
+                status_info["expires"] = status.expires.isoformat()
 
             return json.dumps(status_info, indent=2, default=json_serializer)
         except Exception as e:

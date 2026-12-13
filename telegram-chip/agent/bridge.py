@@ -29,6 +29,7 @@ transcribe=_voice_module.transcribe
 
 LOG = logging.getLogger("telegram_chip_agent")
 RESET_REPLY = "Память этого диалога очищена. Можем начать заново. Сообщения в Telegram остаются на месте."
+CLEAR_FAILED_REPLY = "Память этого диалога очищена, но удалить сообщения в Telegram не получилось. Отправьте /reset ещё раз."
 PHOTO_FAILURE = "Не удалось рассмотреть фото. Пожалуйста, отправьте его ещё раз как обычную фотографию в Telegram или опишите, что на нём."
 VOICE_FAILURE = "Не удалось разобрать голосовое сообщение. Пожалуйста, отправьте его ещё раз покороче или напишите текстом."
 PHOTO_MAX_BYTES = 20 * 1024 * 1024
@@ -130,6 +131,11 @@ class Chip:
         receipt=json.loads(self.call(f'/chats/{chat_id}/messages/{message_id}/voice-played', {}, timeout=8))
         if receipt.get('acknowledged') is not True or receipt.get('played_message_id')!=message_id:
             raise RuntimeError('Voice playback acknowledgement was not confirmed')
+
+    def clear_history(self, chat_id, max_id):
+        receipt = json.loads(self.call(f"/chats/{chat_id}/clear-history", {"max_id": max_id}, timeout=60))
+        if receipt.get("cleared") is not True:
+            raise RuntimeError("Chat history was not cleared")
 
     def set_typing(self, chat_id, active):
         return self.call(f'/chats/{chat_id}/typing', {'active':active}, timeout=4)
@@ -823,13 +829,25 @@ class Bridge:
                             (chat_id, through_message_id, reset_at))
             self.db.execute("UPDATE conversations SET activated_at=MAX(activated_at,?),cursor=MAX(cursor,?) WHERE chat_id=?",
                             (reset_at, reset_at, chat_id))
+            clear_history = acknowledge and chat_id in self.config.get("reset_clears_history_chat_ids", [])
             if acknowledge:
                 self.db.execute("""INSERT INTO reply_jobs(chat_id,message_id,date_ts,text,reply,status)
                     VALUES (?,?,?,'/reset',?,'generated')""",
-                    (chat_id, through_message_id, reset_at, RESET_REPLY))
+                    (chat_id, through_message_id, reset_at, CLEAR_FAILED_REPLY if clear_history else RESET_REPLY))
         if self.config.get('typing_enabled'):
             try:self.chip.set_typing(chat_id,False)
             except Exception as exc:LOG.warning('Typing cancellation unavailable (%s)',type(exc).__name__)
+        if clear_history:
+            try:
+                self.chip.clear_history(chat_id, through_message_id)
+            except Exception as exc:
+                LOG.error("Could not clear Telegram history for chat %s (%s)", chat_id, type(exc).__name__)
+            else:
+                # An empty chat is the confirmation, so the queued failure notice is not sent.
+                with self.db:
+                    self.db.execute("UPDATE reply_jobs SET status='sent',reply=NULL WHERE chat_id=? AND message_id=?",
+                                    (chat_id, through_message_id))
+                LOG.info("Cleared Telegram history for chat %s through message %s", chat_id, through_message_id)
         return True
 
     def reset_commands(self):
@@ -1060,6 +1078,9 @@ class Bridge:
                 receipt = self.chip.read_message(chat_id, mid)
                 message = receipt["message"] if receipt else None
             except Exception as exc:
+                # Typing must not appear before the read tick, so retry for a while before answering anyway.
+                if self.clock() < row["date_ts"] + 60:
+                    raise
                 LOG.warning("Telegram read receipt failed for chat %s (%s); verifying the message directly",
                             chat_id, type(exc).__name__)
                 message = self.chip.snapshots(chat_id, [mid]).get(mid)
@@ -1086,6 +1107,8 @@ class Bridge:
                 played = receipt.get("played_at") if receipt and receipt.get("played_message_id") == mid else None
                 self.db.execute("""INSERT OR IGNORE INTO conversation_audio
                     (chat_id,message_id,metadata,played_at) VALUES (?,?,?,?)""", (chat_id, mid, json.dumps(voice), played))
+        LOG.info("%s message %s in chat %s %.1f s after it was sent", "Read" if receipt else "Could not mark as read",
+                 mid, chat_id, read_at - row["date_ts"])
         return self.db.execute("SELECT * FROM reply_jobs WHERE chat_id=? AND message_id=?", (chat_id, mid)).fetchone()
 
     def capture(self, chats, *, enqueue=True, include_older=False):
@@ -1130,7 +1153,7 @@ class Bridge:
                         text='[Голосовое сообщение] '+text
                         self.db.execute('INSERT OR IGNORE INTO conversation_audio (chat_id,message_id,metadata) VALUES (?,?,?)',
                                         (chat_id,mid,json.dumps(voice)))
-                    if outgoing and text == RESET_REPLY:
+                    if outgoing and text in (RESET_REPLY, CLEAR_FAILED_REPLY):
                         continue
                     self._store_message(chat_id, mid, stamp, text, outgoing, message.get("reply_to"))
                     if self.config.get('handoff_enabled'):
@@ -1488,12 +1511,14 @@ class Bridge:
                 if not control['allowed'] and control.get('ack_source')!=str(message_id):
                     with self.db:self.db.execute("UPDATE reply_jobs SET status='cancelled' WHERE chat_id=? AND message_id=?",(chat_id,message_id))
                     continue
-            start_delay=float(self.config.get('engagement_delay_seconds',0)) if customer_reply else 0
+            # Test chats listed here skip every artificial delay; all other chats keep them.
+            instant=chat_id in self.config.get('instant_reply_chat_ids',[])
+            start_delay=float(self.config.get('engagement_delay_seconds',0)) if customer_reply and not instant else 0
             if start_delay>0 and self.clock()<row['date_ts']+start_delay:
                 blocked.add(chat_id)
                 continue
             read_at=row['read_at']
-            adaptive=customer_reply and self.config.get('reply_seconds_per_character') is not None
+            adaptive=customer_reply and not instant and self.config.get('reply_seconds_per_character') is not None
             if self.sync_history and read_at is None and row["status"] == "received":
                 try:
                     row = self.capture_read_message(row)
@@ -1530,6 +1555,9 @@ class Bridge:
             if adaptive and self.clock()<read_at+float(self.config.get('typing_delay_after_read_seconds',0)):
                 blocked.add(chat_id)
                 continue
+            if customer_reply and row["status"] == "received" and read_at is not None:
+                LOG.info("Started replying to message %s in chat %s %.1f s after reading it",
+                         message_id, chat_id, self.clock() - read_at)
             with TypingPulse(self.chip,chat_id,self.config.get('typing_enabled',False) and customer_reply) as typing:
                 reply = row["reply"]
                 if row["status"] == "received":
@@ -1571,7 +1599,7 @@ class Bridge:
                                     (reply, chat_id, message_id))
                     self.db.commit()
                 # Persisted generated replies wait across polling ticks/restarts, not a blocking sleep.
-                minimum=float(self.config.get('reply_min_delay_seconds',0)) if customer_reply else 0
+                minimum=float(self.config.get('reply_min_delay_seconds',0)) if customer_reply and not instant else 0
                 deadline=row['date_ts']+minimum
                 if adaptive:
                     # Count customer-visible text, excluding photo metadata and local paths.
@@ -1651,14 +1679,15 @@ class Bridge:
                         record = json.loads(reply[len(library.PREFIX):])
                         record['telegram_message_ids'] = album_ids
                         reply = library.PREFIX + json.dumps(record, ensure_ascii=False)
-                    if reply != RESET_REPLY:
+                    if reply not in (RESET_REPLY, CLEAR_FAILED_REPLY):
                         visible = product_photos_module().history_text(reply) if album_ids else reply
                         if reply.startswith(VIDEO_PREFIX):
                             visible = product_videos_module().history_text(reply)
                         self._store_message(chat_id, reply_id, self.clock(), visible, True, message_id)
                     self.db.execute("UPDATE reply_jobs SET status='sent',reply_id=?,reply=?,error=NULL "
                                     "WHERE chat_id=? AND message_id=?", (reply_id, reply, chat_id, message_id))
-                LOG.info("Replied in chat %s to incoming message %s with message %s", chat_id, message_id, reply_id)
+                LOG.info("Replied in chat %s to incoming message %s with message %s, %.1f s after reading it",
+                         chat_id, message_id, reply_id, self.clock() - (read_at or row["date_ts"]))
 
 
 def main():

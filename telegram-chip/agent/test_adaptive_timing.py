@@ -76,3 +76,16 @@ class AdaptiveTimingTests(unittest.TestCase):
         self.assertEqual(self.chip.sent,[])
         self.now=1038;self.worker.tick()
         self.assertEqual(len(self.chip.sent),1)
+
+    def test_instant_chat_skips_every_delay_and_other_chats_keep_them(self):
+        self.config["allowed_chats"]=[{"chat_id":11},{"chat_id":33}]
+        self.config["instant_reply_chat_ids"]=[33]
+        self.worker=self.create_worker()
+        self.feed([message(1)],other=[message(2)])
+        self.worker.tick()
+        self.assertEqual([sent[:2] for sent in self.chip.sent],[(33,2)])
+        self.now=1010;self.worker.tick()
+        self.now=1041;self.worker.tick()
+        self.assertEqual(len(self.chip.sent),1)
+        self.now=1042;self.worker.tick()
+        self.assertEqual([sent[:2] for sent in self.chip.sent],[(33,2),(11,1)])
