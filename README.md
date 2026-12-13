@@ -44,7 +44,9 @@ Owner commands accept explicit `/contact CHANNEL +PHONE MESSAGE` or natural text
 
 Send `/reset` as a standalone message in the agent's Telegram conversation from an account explicitly enabled in `reset_allowed_chat_ids` in `telegram-chip/agent/config.json`. The command resets only the sender's own chat. Restart the Telegram reply worker after changing this configuration.
 
-The worker deletes that chat's earlier messages, reply jobs, rolling summary and summary checkpoints, and confirms the reset without calling the model. A persistent boundary prevents old Telegram messages from being reloaded, including after restart or backfill. Messages after the command remain available. The visible Telegram history, other channels, CRM records and owner-maintained profiles are unchanged. Enable this for test contacts without a personal profile when a completely fresh customer simulation is required.
+For chats also listed in `reset_clears_history_chat_ids`, `/reset` permanently deletes the whole Telegram conversation for both people, up to and including the `/reset` message, and sends no confirmation. If the deletion fails, the agent says so and the memory is still cleared. The connector refuses to clear any chat outside that list. Other reset-enabled chats keep their messages and get the text confirmation.
+
+The worker deletes that chat's earlier messages, reply jobs, rolling summary and summary checkpoints, and confirms the reset without calling the model. A persistent boundary prevents old Telegram messages from being reloaded, including after restart or backfill. Messages after the command remain available. The visible Telegram history (unless clearing is enabled, see above), other channels, CRM records and owner-maintained profiles are unchanged. Enable this for test contacts without a personal profile when a completely fresh customer simulation is required.
 
 ## Receiving Telegram photos
 
@@ -105,6 +107,14 @@ When `reply_seconds_per_character` is set, it replaces the older `reply_min_dela
 `typing_enabled` keeps Telegram’s native typing status active during preparation and the remaining delay. The connector refreshes it every four seconds under a renewable 20-second lease; the worker renews during model/upload calls. Sending or processing failure cancels it, and worker failure lets it expire. This changes pacing, not the rule that the agent answers honestly when asked whether it is an AI.
 
 `mark_read_enabled` sends an explicit Telegram read receipt before typing starts. Receipts are limited to the incoming message being processed (and earlier messages in that same chat), never newer messages or other chats. With adaptive timing, the read time is saved and reused after a restart; if the read step fails, the worker retries it before preparing the reply. A typing error does not prevent a reply. The worker waits `poll_seconds` (1) between polling passes, so all these times are minimums rather than exact appointments.
+
+The account appears online when it reads the message; Telegram keeps showing it online for about five minutes after the last activity. The connector checks that Telegram stored the read position, and while the read step fails the worker keeps retrying for 60 seconds after the message was sent, so typing does not start before the read tick. The worker log records how long after sending each message was read, when the reply was started and when it was sent.
+
+`instant_reply_chat_ids` lists test chats that skip all of these delays. Their replies are sent as soon as they are ready.
+
+New messages reach the connector as Telegram updates, so a poll re-reads only the chats that changed. A full scan of private chats runs every 30 seconds as a safety net. Before 2026-12-13 every poll listed all chats, and Telegram's flood waits added up to 20 seconds to the delays above.
+
+Replies are prepared one at a time. While one reply is being generated, messages in other chats are read and answered later than the configured times.
 
 ## Telegram voice messages
 

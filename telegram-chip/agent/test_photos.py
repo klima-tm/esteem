@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import test_bridge as helpers
 from bridge import Chip, CodexChat, PHOTO_FAILURE, PHOTO_MAX_BYTES, RESET_REPLY
-from media_info import incoming_image_info
+from media_info import incoming_image_info, incoming_voice_info
 
 
 def image_message(mid, caption='', stamp=1000, out=False, size=100):
@@ -171,10 +171,11 @@ class PollPhotoTests(unittest.TestCase):
         if not source.exists():
             source = Path(__file__).resolve().parents[1] / 'telegram_core.py'
         tree = ast.parse(source.read_text())
-        method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == 'poll_new_dms')
+        method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == '_read_new_dms')
         env = {'datetime':datetime, 'json':json, 'User':SimpleNamespace,
                'get_sender_name':lambda msg:'Customer', 'format_entity':lambda entity:{'id':11},
-               'json_serializer':str}
+               'timezone':timezone, 'incoming_image_info':incoming_image_info,
+               'incoming_voice_info':incoming_voice_info}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method],type_ignores=[])), str(source), 'exec'),env)
         def media(name, **kw):
             return type(name, (), kw)()
@@ -184,13 +185,11 @@ class PollPhotoTests(unittest.TestCase):
         video = media('MessageMediaDocument', document=SimpleNamespace(mime_type='video/mp4',size=12,attributes=[]))
         date = datetime(2026,11,10,tzinfo=timezone.utc)
         messages = [SimpleNamespace(id=i+1,date=date,message='',media=m,out=False) for i,m in enumerate([photo, document, preview, video])]
-        async def dialogs(**kw):return [SimpleNamespace(entity=SimpleNamespace(),date=date)]
         async def get_messages(*a,**kw):return messages
-        async def wait():pass
-        fake = SimpleNamespace(client=SimpleNamespace(get_dialogs=dialogs,get_messages=get_messages),_wait_for_rate_limit=wait)
-        result = json.loads(asyncio.run(env['poll_new_dms'](fake,date.timestamp()-1)))
-        self.assertEqual([m['msg_id'] for m in result[0]['messages']], [1,2])
-        self.assertEqual(result[0]['messages'][1]['image']['mime_type'], 'image/png')
+        fake = SimpleNamespace(client=SimpleNamespace(get_messages=get_messages))
+        result = asyncio.run(env['_read_new_dms'](fake,SimpleNamespace(),date.timestamp()-1,10))
+        self.assertEqual([m['msg_id'] for m in result['messages']], [1,2])
+        self.assertEqual(result['messages'][1]['image']['mime_type'], 'image/png')
 
 
 if __name__ == '__main__':

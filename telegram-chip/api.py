@@ -68,6 +68,10 @@ class TypingRequest(BaseModel):
     active: bool = Field(True, strict=True)
 
 
+class ClearHistoryRequest(BaseModel):
+    max_id: int = Field(gt=0, strict=True)
+
+
 class EditMessageRequest(BaseModel):
     chat_id: Union[int, str]
     message_id: int
@@ -330,6 +334,18 @@ async def mark_voice_played(chat_id: str, message_id: int):
 @app.post("/chats/{chat_id}/typing", response_model=ApiResponse)
 async def set_typing(chat_id: str, request: TypingRequest):
     result = await telegram.set_typing(chat_id, request.active)
+    return ApiResponse(success=True, data=json.dumps(result))
+
+
+@app.post("/chats/{chat_id}/clear-history", response_model=ApiResponse)
+async def clear_history(chat_id: int, request: ClearHistoryRequest):
+    """Delete a private chat for both people. Only chats enabled in the agent config."""
+    try:
+        result = await telegram.clear_private_history(chat_id, request.max_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return ApiResponse(success=True, data=json.dumps(result))
 
 

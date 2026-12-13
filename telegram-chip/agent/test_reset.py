@@ -1,7 +1,7 @@
 import unittest
 import test_bridge as helpers
 from test_bridge import message
-from bridge import RESET_REPLY
+from bridge import CLEAR_FAILED_REPLY, RESET_REPLY
 
 
 class ResetTests(unittest.TestCase):
@@ -91,6 +91,27 @@ class ResetTests(unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.chip.sent, [(11,3,RESET_REPLY), (11,4,'reply: after')])
         self.assertEqual(self.model.calls, [([], 'after')])
+
+    def test_reset_can_also_delete_the_chat_and_then_stays_silent(self):
+        self.config['reset_clears_history_chat_ids'] = [11]
+        cleared = []
+        self.chip.clear_history = lambda *args: cleared.append(args)
+        self.feed([message(1, 'old'), message(2, '/reset', stamp=1001), message(3, 'new', stamp=1002)])
+        self.worker.tick()
+        self.worker = self.create_worker()
+        self.worker.tick()
+        self.assertEqual(cleared, [(11, 2)])
+        self.assertEqual(self.chip.sent, [(11, 3, 'reply: new')])
+        self.assertEqual(self.model.calls, [([], 'new')])
+
+    def test_failed_chat_deletion_is_reported_to_the_customer(self):
+        self.config['reset_clears_history_chat_ids'] = [11]
+        def fail(*args):raise TimeoutError()
+        self.chip.clear_history = fail
+        self.feed([message(1, '/reset')])
+        self.worker.tick()
+        self.assertEqual(self.chip.sent, [(11, 1, CLEAR_FAILED_REPLY)])
+        self.assertEqual(self.worker.history(11), [])
 
 
 if __name__ == '__main__':

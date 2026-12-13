@@ -53,6 +53,26 @@ class MessageHistoryTests(unittest.TestCase):
         self.chip.live.pop(mid, None)
         self.chip.changes.append({"kind": "delete", "ids": [mid], "seen_at": seen_at})
 
+    def test_typing_never_starts_before_the_read_tick(self):
+        typing = []
+        self.config.update(typing_enabled=True)
+        self.chip.set_typing = lambda chat, active: typing.append(active)
+        confirm, failures = self.chip.read_message, [TimeoutError(), TimeoutError()]
+        def read(chat, mid):
+            if failures:
+                raise failures.pop()
+            return confirm(chat, mid)
+        self.chip.read_message = read
+        self.feed(message(1, "Здравствуйте"))
+        for now in (1006, 1007):
+            self.now = now
+            self.worker.tick()
+            self.assertEqual((typing, self.chip.sent), ([], []))
+        self.now = 1008
+        self.worker.tick()
+        self.assertTrue(typing[0])
+        self.assertEqual(len(self.chip.sent), 1)
+
     def test_message_already_read_in_telegram_is_captured_only_by_bot(self):
         self.feed({**message(1, "До открытия"), "unread": False})
         self.worker.tick()
