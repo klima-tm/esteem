@@ -1431,7 +1431,7 @@ class TelegramCore:
         if type(chat_id) is not int or type(max_id) is not int or chat_id<=0 or max_id<=0:
             raise ValueError('A private chat and a positive message ID are required')
         config=json.loads((SKILL_DIR/'agent/config.json').read_text())
-        if chat_id not in config.get('reset_clears_history_chat_ids',[]):
+        if not config.get('reset_clears_history') or chat_id not in config.get('reset_allowed_chat_ids',[]):
             raise PermissionError('History clearing is not enabled for this chat')
         peer=await self.client.get_input_entity(types.PeerUser(chat_id))
         while True:

@@ -44,7 +44,7 @@ Owner commands accept explicit `/contact CHANNEL +PHONE MESSAGE` or natural text
 
 Send `/reset` as a standalone message in the agent's Telegram conversation from an account explicitly enabled in `reset_allowed_chat_ids` in `telegram-chip/agent/config.json`. The command resets only the sender's own chat. Restart the Telegram reply worker after changing this configuration.
 
-For chats also listed in `reset_clears_history_chat_ids`, `/reset` permanently deletes the whole Telegram conversation for both people, up to and including the `/reset` message, and sends no confirmation. If the deletion fails, the agent says so and the memory is still cleared. The connector refuses to clear any chat outside that list. Other reset-enabled chats keep their messages and get the text confirmation.
+With `reset_clears_history` enabled, `/reset` also permanently deletes the whole Telegram conversation for both people, up to and including the `/reset` message, and sends no confirmation. This applies to every chat in `reset_allowed_chat_ids`, and the connector refuses any other chat. If the deletion fails, the agent says so and the memory is still cleared. Without this setting, messages stay and the customer gets a text confirmation. A `/reset` sent while a reply is being prepared takes effect when that preparation ends, and the prepared reply is not sent.
 
 The worker deletes that chat's earlier messages, reply jobs, rolling summary and summary checkpoints, and confirms the reset without calling the model. A persistent boundary prevents old Telegram messages from being reloaded, including after restart or backfill. Messages after the command remain available. The visible Telegram history (unless clearing is enabled, see above), other channels, CRM records and owner-maintained profiles are unchanged. Enable this for test contacts without a personal profile when a completely fresh customer simulation is required.
 
@@ -63,6 +63,10 @@ Telegram and MAX use the configured model to select tags from the conversation a
 The `product_photos_enabled` setting controls Telegram/MAX lookup. Their systemd drop-ins under `ops/systemd/drop-ins/` grant write access only to photo state/cache. Customer photos, `/reset`, and owner-control commands retain their existing paths. Company tags are not proof of stock, precise color/material, or vehicle fitment. For example, `leather` covers both natural and eco-leather, and a `black` tag can include a multicolor product. Extra untagged angles require separate verification and are not automatically taken from the same folder.
 
 Run shared checks with `(cd photos && python3 -m unittest test_product_photos)` and Hermes plugin validation with `hermes plugins doctor photos/hermes_plugin --ci` using the installed Hermes runtime.
+
+Photo search uses `photos/state/tag-index.json`, a local copy of the Dropbox tags. `photos/tag_index.py` rebuilds it through `esteem-photo-index.timer` about every 15 minutes, so a newly tagged photo becomes available after up to about 20 minutes. Each chosen photo's tags are still checked in Dropbox before it is sent. If the index is missing or more than six hours old, the search pages through Dropbox directly, which can take more than a minute for an introduction.
+
+For Telegram, the model writes only the caption for outgoing photos; visual notes are written for MAX, which stores them.
 
 ## Client consultation upgrade — 9 December 2026
 
@@ -114,7 +118,7 @@ The account appears online when it reads the message; Telegram keeps showing it 
 
 New messages reach the connector as Telegram updates, so a poll re-reads only the chats that changed. A full scan of private chats runs every 30 seconds as a safety net. Before 2026-12-13 every poll listed all chats, and Telegram's flood waits added up to 20 seconds to the delays above.
 
-Replies are prepared one at a time. While one reply is being generated, messages in other chats are read and answered later than the configured times.
+Up to `parallel_replies` (4) chats are answered at the same time; messages within one chat are still answered in order. If the customer edits or deletes a message while a reply is being written, the reply is written again from the current text.
 
 ## Telegram voice messages
 

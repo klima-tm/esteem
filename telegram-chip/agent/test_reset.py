@@ -93,7 +93,7 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(self.model.calls, [([], 'after')])
 
     def test_reset_can_also_delete_the_chat_and_then_stays_silent(self):
-        self.config['reset_clears_history_chat_ids'] = [11]
+        self.config['reset_clears_history'] = True
         cleared = []
         self.chip.clear_history = lambda *args: cleared.append(args)
         self.feed([message(1, 'old'), message(2, '/reset', stamp=1001), message(3, 'new', stamp=1002)])
@@ -105,7 +105,7 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(self.model.calls, [([], 'new')])
 
     def test_failed_chat_deletion_is_reported_to_the_customer(self):
-        self.config['reset_clears_history_chat_ids'] = [11]
+        self.config['reset_clears_history'] = True
         def fail(*args):raise TimeoutError()
         self.chip.clear_history = fail
         self.feed([message(1, '/reset')])

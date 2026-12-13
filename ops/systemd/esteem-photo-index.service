@@ -1,0 +1,17 @@
+[Unit]
+Description=Esteem local index of Dropbox photo tags
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/projects/esteem/photos
+ExecStart=/usr/bin/python3 /root/projects/esteem/photos/tag_index.py
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+TimeoutStartSec=900
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/projects/esteem/photos/state

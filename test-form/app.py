@@ -2,6 +2,7 @@
 import hashlib,hmac,html,http.server,importlib.util,json,logging,os,re,secrets,sqlite3,sys,threading,time,uuid
 from pathlib import Path
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 ROOT=Path(__file__).resolve().parent
 ESTEEM=ROOT.parent
 sys.path.insert(0,str(ESTEEM/'photos'))
@@ -116,10 +117,18 @@ class Flow:
             except Exception:pass
             LOG.warning('Submission %s requires review (%s)',key,type(exc).__name__)
     def run(self):
+        # Requests that arrive together are prepared side by side, each by one worker.
+        active=set();pool=ThreadPoolExecutor(3)
+        def work(key):
+            try:self.process(key)
+            except Exception:LOG.exception('Submission %s failed',key)
+            finally:active.discard(key)
         while True:
             with self.db() as db:keys=[r[0] for r in db.execute("SELECT id FROM jobs WHERE status IN ('queued','recorded','generating') ORDER BY created")]
-            for key in keys:self.process(key)
-            time.sleep(2)
+            for key in keys:
+                if key not in active:
+                    active.add(key);pool.submit(work,key)
+            time.sleep(1)
 
 def serve(flow,token):
     prefix='/t/'+token
