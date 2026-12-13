@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the Esteem photo tag index
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target

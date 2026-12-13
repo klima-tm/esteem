@@ -14,7 +14,10 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 STATE = Path('/root/projects/esteem/photos/state')
+# Built by tag_index.py every few minutes; an older file is ignored and Dropbox is searched directly.
+INDEX_NAME, INDEX_MAX_AGE = 'tag-index.json', 6 * 3600
 ROOT = '/Products Esteem'
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
 PREFIX = '\x1eESTEEM_PHOTOS_V1:'
 PRODUCTS = set('mats bag suitcase suitbag trunk trunkbox luggage keycase watchcase pillow seatscape wallet notebook statuette shoehorn beltplugs nametag pets booster seat shell painting helmet keybox template iphonecase backpack other'.split())
 MODELS = set('lusso corsa corsamini corsapro martello diamante elegantemini elegante monte laptop business cosmetic shoebag 2d 3d'.split())
@@ -72,6 +75,18 @@ class DropboxPhotos:
         state = state or STATE
         self.state, self.opener = Path(state), opener
         self.cache = self.state/'photo-cache'
+        self._index = None
+
+    def index(self):
+        """Tagged files from the local index, or None when it is missing or too old."""
+        if self._index is None:
+            try:
+                data = json.loads((self.state/INDEX_NAME).read_text())
+                fresh = data['root'] == ROOT and time.time() - data['built_at'] < INDEX_MAX_AGE
+                self._index = data['files'] if fresh else False
+            except (OSError, ValueError, KeyError):
+                self._index = False
+        return self._index or None
 
     def token(self):
         with (self.state/'dropbox-token.lock').open('a') as lock:
@@ -96,7 +111,8 @@ class DropboxPhotos:
             return token['access_token']
 
     def rpc(self, route, payload):
-        if route not in {'files/search_v2','files/search/continue_v2','files/tags/get','files/get_metadata','files/list_folder'}:
+        if route not in {'files/search_v2','files/search/continue_v2','files/tags/get','files/get_metadata',
+                         'files/list_folder','files/list_folder/continue'}:
             raise PhotoError('Unsupported Dropbox operation')
         req = Request('https://api.dropboxapi.com/2/'+route, data=json.dumps(payload).encode(),
                       headers={'Authorization':'Bearer '+self.token(), 'Content-Type':'application/json'})
@@ -116,31 +132,19 @@ class DropboxPhotos:
         tags = clean_tags(tags)
         if type(count) is not int or not 1 <= count <= 5: raise PhotoError('Select 1–5 photos')
         excluded = set(exclude_ids)
-        # Search one selective tag, then verify every required tag. Dropbox multi-tag search can be OR.
-        primary = next((t for t in tags if t in MODELS), None)
-        primary = primary or next((t for t in tags if t not in PRODUCTS|MATERIALS|COLORS|{'studio','life','prof'}), tags[0])
-        data = self.rpc('files/search_v2', {'query':'#'+primary, 'options':{'path':ROOT,'max_results':100}})
-        seen, found, pages = set(), [], 0
-        while True:
-            pages += 1
-            files = []
-            for match in data.get('matches',[]):
-                m = match.get('metadata',{}); m = m.get('metadata',m)
-                if (m.get('.tag') == 'file' and in_root(m.get('path_display')) and m.get('id') not in seen
-                        and Path(m.get('name','')).suffix.lower() in extensions
-                        and m.get('id') not in excluded and m.get('is_downloadable',True)
-                        and str(Path(m['path_display']).parent) not in exclude_folders):
-                    seen.add(m['id']); files.append(m)
-            actual = self.tags_for(files)
-            for m in files:
-                present = actual.get(m['path_display'].lower(),set())
-                if set(tags).issubset(present) and not forbidden_material(m['path_display'], present):
-                    found.append({**m,'tags':sorted(present)})
-            enough = (len({str(Path(m['path_display']).parent) for m in found}) if distinct_products else len(found)) >= count
-            if enough or not data.get('has_more'): break
-            if pages >= 10:
-                raise PhotoError('Photo search limit reached before completing selection')
-            data = self.rpc('files/search/continue_v2', {'cursor':data['cursor']})
+        wanted = set(tags)
+        def eligible(m):
+            return (m.get('.tag') == 'file' and in_root(m.get('path_display'))
+                    and Path(m.get('name','')).suffix.lower() in extensions
+                    and m.get('id') not in excluded and m.get('is_downloadable',True)
+                    and (m.get('size',0) <= MAX_PHOTO_BYTES or Path(m['name']).suffix.lower() not in IMAGE_EXTENSIONS)
+                    and str(Path(m['path_display']).parent) not in exclude_folders)
+        index = self.index()
+        if index is None:
+            found = self.live_matches(tags, count, eligible, distinct_products)
+        else:
+            found = [m for m in index if wanted.issubset(m['tags']) and eligible(m)
+                     and not forbidden_material(m['path_display'], set(m['tags']))]
         found.sort(key=lambda m: ('studio' not in m['tags'], 'prof' not in m['tags'], m['path_display']))
         # Prefer distinct product folders rather than multiple angles of the same example.
         selected, folders = [], set()
@@ -157,14 +161,40 @@ class DropboxPhotos:
                 selected.append(m);selected_ids.add(m['id'])
         return selected
 
+    def live_matches(self, tags, count, eligible, distinct_products):
+        """Page through Dropbox search. Slow: used only without a fresh local index."""
+        # Search one selective tag, then verify every required tag. Dropbox multi-tag search can be OR.
+        primary = next((t for t in tags if t in MODELS), None)
+        primary = primary or next((t for t in tags if t not in PRODUCTS|MATERIALS|COLORS|{'studio','life','prof'}), tags[0])
+        data = self.rpc('files/search_v2', {'query':'#'+primary, 'options':{'path':ROOT,'max_results':100}})
+        seen, found, pages = set(), [], 0
+        while True:
+            pages += 1
+            files = []
+            for match in data.get('matches',[]):
+                m = match.get('metadata',{}); m = m.get('metadata',m)
+                if m.get('id') not in seen and eligible(m):
+                    seen.add(m['id']); files.append(m)
+            actual = self.tags_for(files)
+            for m in files:
+                present = actual.get(m['path_display'].lower(),set())
+                if set(tags).issubset(present) and not forbidden_material(m['path_display'], present):
+                    found.append({**m,'tags':sorted(present)})
+            enough = (len({str(Path(m['path_display']).parent) for m in found}) if distinct_products else len(found)) >= count
+            if enough or not data.get('has_more'): break
+            if pages >= 10:
+                raise PhotoError('Photo search limit reached before completing selection')
+            data = self.rpc('files/search/continue_v2', {'cursor':data['cursor']})
+        return found
+
     def content(self, route, payload):
         req = Request('https://content.dropboxapi.com/2/'+route, data=b'', headers={
             'Authorization':'Bearer '+self.token(), 'Dropbox-API-Arg':json.dumps(payload,ensure_ascii=True)})
         try:
-            with self.opener(req, timeout=60) as r: data = r.read(8*1024*1024+1)
+            with self.opener(req, timeout=60) as r: data = r.read(MAX_PHOTO_BYTES+1)
         except Exception:
             raise PhotoError('Photo download unavailable') from None
-        if not 0 < len(data) <= 8*1024*1024: raise PhotoError('Photo exceeds delivery size limit')
+        if not 0 < len(data) <= MAX_PHOTO_BYTES: raise PhotoError('Photo exceeds delivery size limit')
         return data
 
     def download(self, asset, required_tags):

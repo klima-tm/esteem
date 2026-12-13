@@ -71,7 +71,7 @@ class ClearHistoryTests(unittest.IsolatedAsyncioTestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         (Path(temp.name) / "agent").mkdir()
-        (Path(temp.name) / "agent/config.json").write_text('{"reset_clears_history_chat_ids":[11]}')
+        (Path(temp.name) / "agent/config.json").write_text('{"reset_clears_history":true,"reset_allowed_chat_ids":[11]}')
         patcher = patch.object(telegram_core, "SKILL_DIR", Path(temp.name))
         patcher.start()
         self.addCleanup(patcher.stop)
