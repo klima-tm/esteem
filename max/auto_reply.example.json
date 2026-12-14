@@ -1,5 +1,5 @@
 {
-  "model": "gpt-6.1-sol",
+  "model": "gpt-6.2-sol",
   "codex_bin": "/opt/esteem/codex-0.169.0/node_modules/.bin/codex",
   "model_timeout_seconds": 120,
   "memory_file": "/root/projects/esteem/AGENT.md",
